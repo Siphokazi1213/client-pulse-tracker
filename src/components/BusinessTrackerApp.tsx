@@ -92,7 +92,12 @@ interface ImportedClientCandidate {
   phone: string;
   email: string;
   expectedAmount: number;
+  amountPaid: number;
   serviceType: "Monthly" | "Ad-Hoc";
+  status: "unpaid" | "paid";
+  paymentMethod?: PaymentMethod;
+  paidDate?: string;
+  paymentNote?: string;
 }
 
 interface StaffMember {
@@ -195,6 +200,24 @@ const normalizeSAPhone = (raw: string): string => {
   return digits;
 };
 
+const normalizePaymentDate = (raw: string): string => {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return new Date().toISOString().split("T")[0];
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+
+  const slashMatch = trimmed.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  if (slashMatch) {
+    const [, day, month, year] = slashMatch;
+    return `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+  }
+
+  const parsed = new Date(trimmed);
+  if (!isNaN(parsed.getTime())) {
+    return parsed.toISOString().split("T")[0];
+  }
+  return new Date().toISOString().split("T")[0];
+};
+
 const parseClientCSV = (csvText: string): ImportedClientCandidate[] => {
   const lines = csvText
     .split(/\r?\n/)
@@ -232,50 +255,92 @@ const parseClientCSV = (csvText: string): ImportedClientCandidate[] => {
       h.includes("phone") ||
       h.includes("email") ||
       h.includes("amount") ||
-      h.includes("rate")
+      h.includes("payment")
   );
 
-  let nameIdx = 0;
-  let phoneIdx = 1;
-  let emailIdx = 2;
-  let amountIdx = 3;
-  let typeIdx = 4;
+  const findCol = (keywords: string[], fallback = -1) => {
+    const idx = firstRow.findIndex((h) => keywords.some((k) => h.includes(k)));
+    return idx !== -1 ? idx : fallback;
+  };
 
-  if (hasHeader) {
-    const findCol = (keywords: string[], fallback: number) => {
-      const idx = firstRow.findIndex((h) => keywords.some((k) => h.includes(k)));
-      return idx !== -1 ? idx : fallback;
-    };
-    nameIdx = findCol(["customer", "client", "name"], 0);
-    phoneIdx = findCol(["phone", "mobile", "whatsapp", "cell", "tel"], 1);
-    emailIdx = findCol(["email", "e-mail", "mail"], 2);
-    amountIdx = findCol(["amount", "rate", "price", "fee", "balance", "total"], 3);
-    typeIdx = findCol(["type", "frequency", "service", "plan"], 4);
-  }
+  const nameIdx = hasHeader ? findCol(["client name", "customer", "client", "name"], 0) : 0;
+  const addressIdx = hasHeader ? findCol(["property", "address"], -1) : -1;
+  const phoneIdx = hasHeader ? findCol(["phone", "whatsapp", "mobile", "cell"], 2) : 1;
+  const emailIdx = hasHeader ? findCol(["email", "e-mail", "mail"], 3) : 2;
+  const clientTypeIdx = hasHeader ? findCol(["client type"], -1) : -1;
+  const freqIdx = hasHeader ? findCol(["service frequency", "frequency", "service"], 5) : 4;
+  const methodIdx = hasHeader ? findCol(["payment method", "method"], -1) : -1;
+  const pay1AmtIdx = hasHeader ? findCol(["1st payment amount", "amount", "rate"], 7) : 3;
+  const pay1DateIdx = hasHeader ? findCol(["1st payment date", "payment date", "date"], -1) : -1;
+  const pay2AmtIdx = hasHeader ? findCol(["2nd payment amount"], -1) : -1;
+  const pay2DateIdx = hasHeader ? findCol(["2nd payment date"], -1) : -1;
+
+  const cleanRand = (val?: string) => {
+    if (!val) return 0;
+    const cleaned = val.replace(/R/gi, "").replace(/\s+/g, "").replace(/,/g, "");
+    return parseFloat(cleaned) || 0;
+  };
 
   const dataLines = hasHeader ? lines.slice(1) : lines;
   return dataLines
     .map((line, index) => {
       const cols = splitRow(line);
-      const name = cols[nameIdx] || "";
-      if (!name) return null;
+      const rawName = (cols[nameIdx] || "").trim();
+      if (!rawName) return null;
 
+      const address = addressIdx !== -1 ? (cols[addressIdx] || "").trim() : "";
+      const displayName = address ? `${rawName} (${address})` : rawName;
       const phone = normalizeSAPhone(cols[phoneIdx] || "");
-      const email = cols[emailIdx] || "";
-      const rawAmt = (cols[amountIdx] || "0").replace(/[^0-9.]/g, "");
-      const amount = parseFloat(rawAmt) || 0;
-      const rawType = (cols[typeIdx] || "").toLowerCase();
+      const email = (cols[emailIdx] || "").trim();
+
+      const rawFreq = [
+        freqIdx !== -1 ? cols[freqIdx] : "",
+        clientTypeIdx !== -1 ? cols[clientTypeIdx] : "",
+      ]
+        .join(" ")
+        .toLowerCase();
       const serviceType: "Monthly" | "Ad-Hoc" =
-        rawType.includes("ad") || rawType.includes("once") ? "Ad-Hoc" : "Monthly";
+        rawFreq.includes("ad") || rawFreq.includes("once") ? "Ad-Hoc" : "Monthly";
+
+      const amt1 = cleanRand(cols[pay1AmtIdx]);
+      const amt2 = pay2AmtIdx !== -1 ? cleanRand(cols[pay2AmtIdx]) : 0;
+      const totalPaid = amt1 + amt2;
+
+      const date1 = pay1DateIdx !== -1 ? (cols[pay1DateIdx] || "").trim() : "";
+      const date2 = pay2DateIdx !== -1 ? (cols[pay2DateIdx] || "").trim() : "";
+      const latestDate = date2 || date1;
+
+      const rawMethod =
+        methodIdx !== -1 ? (cols[methodIdx] || "").toLowerCase() : "";
+      const paymentMethod: PaymentMethod = rawMethod.includes("cash")
+        ? "Cash"
+        : rawMethod.includes("wallet")
+        ? "eWallet"
+        : "EFT";
+
+      const isPaid = totalPaid > 0 || Boolean(latestDate);
+      const notes: string[] = [];
+      if (amt1 > 0 && amt2 > 0) {
+        notes.push(
+          `1st: R${amt1.toLocaleString()} (${date1 || "Paid"}), 2nd: R${amt2.toLocaleString()} (${
+            date2 || "Paid"
+          })`
+        );
+      }
 
       return {
         tempId: `imp-${Date.now()}-${index}`,
         selected: true,
-        name,
+        name: displayName,
         phone,
         email,
-        expectedAmount: amount,
+        expectedAmount: totalPaid > 0 ? totalPaid : 0,
+        amountPaid: totalPaid,
         serviceType,
+        status: isPaid ? "paid" : "unpaid",
+        paymentMethod: isPaid ? paymentMethod : undefined,
+        paidDate: isPaid ? normalizePaymentDate(latestDate) : undefined,
+        paymentNote: notes.join(" · ") || undefined,
       };
     })
     .filter(Boolean) as ImportedClientCandidate[];
@@ -975,10 +1040,9 @@ export default function BusinessTrackerApp({
 
   const handleDownloadSampleCSV = () => {
     const sample =
-      "Name,Phone,Email,Amount,Service Type\n" +
-      "Mrs. T. Mokoena,082 444 9876,tmokoena@example.co.za,850,Monthly\n" +
-      "Mr. J. Botha,083 555 1122,jbotha@example.co.za,1500,Ad-Hoc\n" +
-      "Willowbrook Estate,071 888 3344,admin@willowbrook.co.za,4200,Monthly\n";
+      "Client Name,Property / Address,Phone / WhatsApp,Email,Client Type,Service Frequency,Payment Method,1st Payment Amount (ZAR),1st Payment Date,2nd Payment Amount (ZAR),2nd Payment Date\n" +
+      "Mrs. T. Mokoena,14 Acacia Ave,082 444 9876,tmokoena@example.co.za,Residential,Monthly,EFT,850,2026-12-02,,\n" +
+      "Mr. J. Botha,8 Oak St,083 555 1122,jbotha@example.co.za,Residential,Ad-Hoc,Cash,,,,\n";
     const blob = new Blob([sample], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -1007,6 +1071,7 @@ export default function BusinessTrackerApp({
     const chosen = importedCandidates.filter((c) => c.selected);
     if (chosen.length === 0 || !activeWorkspaceId) return;
     setSaving(true);
+    setDbError(null);
 
     const payload = chosen.map((c) => ({
       workspace_id: activeWorkspaceId,
@@ -1017,23 +1082,30 @@ export default function BusinessTrackerApp({
       preferred_contact: c.phone ? "WhatsApp" : "Email",
       base_monthly_rate: c.expectedAmount,
       expected_amount: c.expectedAmount,
-      amount_paid: 0,
+      amount_paid: c.amountPaid,
       credit_balance: 0,
+      payment_note: c.paymentNote || null,
       service_type: c.serviceType,
-      invoice_sent: false,
+      invoice_sent: c.status === "paid",
       reminder_sent: false,
-      status: "unpaid",
+      status: c.status,
+      payment_method: c.status === "paid" ? c.paymentMethod || "EFT" : null,
+      paid_date: c.status === "paid" ? c.paidDate || null : null,
     }));
 
-    const { error } = await supabase.from("clients").insert(payload);
-    setSaving(false);
-
-    if (error) {
-      setDbError(error.message);
-      return;
+    const CHUNK_SIZE = 100;
+    for (let i = 0; i < payload.length; i += CHUNK_SIZE) {
+      const chunk = payload.slice(i, i + CHUNK_SIZE);
+      const { error } = await supabase.from("clients").insert(chunk);
+      if (error) {
+        setSaving(false);
+        setDbError(`Stopped at row ${i + 1}: ${error.message}`);
+        return;
+      }
     }
 
     await fetchWorkspaceRecords(activeWorkspaceId);
+    setSaving(false);
     setImportedCandidates([]);
     setCsvFileName("");
     setShowAddClientModal(false);
@@ -2987,7 +3059,7 @@ export default function BusinessTrackerApp({
                       Upload a .CSV file from QuickBooks, Google Sheets, or Excel
                     </p>
                     <p className="text-[11px] text-[#6E6E73] mt-0.5">
-                      Automatically reads Name, Phone/WhatsApp, Email, Amount & Type.
+                      Automatically reads Name, Address, Phone, Email, Payment Amounts & Dates.
                     </p>
                   </div>
 
@@ -3059,9 +3131,16 @@ export default function BusinessTrackerApp({
 
                           <div className="text-right shrink-0">
                             <p className="text-xs font-semibold text-[#1D1D1F] tabular-nums">
-                              R{item.expectedAmount.toLocaleString()}
+                              R{item.amountPaid.toLocaleString()}
                             </p>
-                            <span className="text-[10px] text-[#6E6E73]">
+                            <span
+                              className={`text-[10px] font-semibold ${
+                                item.status === "paid"
+                                  ? "text-[#248A3D]"
+                                  : "text-[#B25000]"
+                              }`}
+                            >
+                              {item.status === "paid" ? "Paid" : "Unpaid"} ·{" "}
                               {item.serviceType}
                             </span>
                           </div>
