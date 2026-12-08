@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { supabase } from "@/lib/supabase";
+import * as XLSX from "xlsx";
 import {
   Camera,
   Plus,
@@ -85,6 +86,12 @@ interface Client {
   paidDate?: string;
 }
 
+interface ClientArrearsInfo {
+  unpaidPriorMonths: string[];
+  unpaidPriorAmount: number;
+  skippedMonths: string[];
+}
+
 interface ImportedClientCandidate {
   tempId: string;
   selected: boolean;
@@ -150,10 +157,27 @@ const DEFAULT_CATEGORIES = [
   "Other",
 ];
 
+// Timezone-safe local YYYY-MM-DD (prevents UTC midnight-2am SAST date shifts)
+const getLocalTodayISO = () => {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+};
+
 const formatMonthLabel = (ym: string) => {
+  if (!ym || !ym.includes("-")) return ym || "";
   const [year, month] = ym.split("-").map(Number);
   const date = new Date(year, month - 1, 1);
   return date.toLocaleDateString("en-ZA", { month: "long", year: "numeric" });
+};
+
+const formatShortMonth = (ym: string) => {
+  if (!ym || !ym.includes("-")) return ym || "";
+  const [year, month] = ym.split("-").map(Number);
+  const date = new Date(year, month - 1, 1);
+  return date.toLocaleDateString("en-ZA", { month: "short", year: "2-digit" });
 };
 
 const getNextMonth = (ym: string) => {
@@ -166,6 +190,18 @@ const getPreviousMonth = (ym: string) => {
   const [year, month] = ym.split("-").map(Number);
   if (month === 1) return `${year - 1}-12`;
   return `${year}-${String(month - 1).padStart(2, "0")}`;
+};
+
+const getMonthsBetween = (startYm: string, endYm: string): string[] => {
+  const result: string[] = [];
+  let cursor = getNextMonth(startYm);
+  let safety = 0;
+  while (cursor < endYm && safety < 60) {
+    result.push(cursor);
+    cursor = getNextMonth(cursor);
+    safety++;
+  }
+  return result;
 };
 
 const getDaysUntilDue = (dueDateStr: string) => {
@@ -188,7 +224,10 @@ const advanceRecurringDate = (
   else if (frequency === "Every 6 Months") d.setMonth(d.getMonth() + 6);
   else if (frequency === "Yearly") d.setFullYear(d.getFullYear() + 1);
   else if (frequency === "Custom Days") d.setDate(d.getDate() + (customDays || 30));
-  return d.toISOString().split("T")[0];
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
 };
 
 const normalizeSAPhone = (raw: string): string => {
@@ -202,7 +241,7 @@ const normalizeSAPhone = (raw: string): string => {
 
 const normalizePaymentDate = (raw: string): string => {
   const trimmed = (raw || "").trim();
-  if (!trimmed) return new Date().toISOString().split("T")[0];
+  if (!trimmed) return getLocalTodayISO();
   if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
 
   const slashMatch = trimmed.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
@@ -213,9 +252,12 @@ const normalizePaymentDate = (raw: string): string => {
 
   const parsed = new Date(trimmed);
   if (!isNaN(parsed.getTime())) {
-    return parsed.toISOString().split("T")[0];
+    const year = parsed.getFullYear();
+    const month = String(parsed.getMonth() + 1).padStart(2, "0");
+    const day = String(parsed.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
   }
-  return new Date().toISOString().split("T")[0];
+  return getLocalTodayISO();
 };
 
 const parseClientCSV = (csvText: string): ImportedClientCandidate[] => {
@@ -270,6 +312,7 @@ const parseClientCSV = (csvText: string): ImportedClientCandidate[] => {
   const clientTypeIdx = hasHeader ? findCol(["client type"], -1) : -1;
   const freqIdx = hasHeader ? findCol(["service frequency", "frequency", "service"], 5) : 4;
   const methodIdx = hasHeader ? findCol(["payment method", "method"], -1) : -1;
+  const rateIdx = hasHeader ? findCol(["monthly rate", "expected", "fee", "price"], -1) : -1;
   const pay1AmtIdx = hasHeader ? findCol(["1st payment amount", "amount", "rate"], 7) : 3;
   const pay1DateIdx = hasHeader ? findCol(["1st payment date", "payment date", "date"], -1) : -1;
   const pay2AmtIdx = hasHeader ? findCol(["2nd payment amount"], -1) : -1;
@@ -302,6 +345,7 @@ const parseClientCSV = (csvText: string): ImportedClientCandidate[] => {
       const serviceType: "Monthly" | "Ad-Hoc" =
         rawFreq.includes("ad") || rawFreq.includes("once") ? "Ad-Hoc" : "Monthly";
 
+      const statedRate = rateIdx !== -1 ? cleanRand(cols[rateIdx]) : 0;
       const amt1 = cleanRand(cols[pay1AmtIdx]);
       const amt2 = pay2AmtIdx !== -1 ? cleanRand(cols[pay2AmtIdx]) : 0;
       const totalPaid = amt1 + amt2;
@@ -319,6 +363,9 @@ const parseClientCSV = (csvText: string): ImportedClientCandidate[] => {
         : "EFT";
 
       const isPaid = totalPaid > 0 || Boolean(latestDate);
+      const expectedAmount =
+        statedRate > 0 ? statedRate : totalPaid > 0 ? totalPaid : 0;
+
       const notes: string[] = [];
       if (amt1 > 0 && amt2 > 0) {
         notes.push(
@@ -334,7 +381,7 @@ const parseClientCSV = (csvText: string): ImportedClientCandidate[] => {
         name: displayName,
         phone,
         email,
-        expectedAmount: totalPaid > 0 ? totalPaid : 0,
+        expectedAmount,
         amountPaid: totalPaid,
         serviceType,
         status: isPaid ? "paid" : "unpaid",
@@ -369,6 +416,7 @@ export default function BusinessTrackerApp({
 
   // Modals & filters
   const [showRolloverModal, setShowRolloverModal] = useState(false);
+  const [rolloverTargetMonth, setRolloverTargetMonth] = useState<string>("");
   const [showNewCompanyModal, setShowNewCompanyModal] = useState(false);
   const [newCompanyForm, setNewCompanyForm] = useState({
     name: "",
@@ -384,6 +432,7 @@ export default function BusinessTrackerApp({
 
   const [activeTab, setActiveTab] = useState<"unpaid" | "paid" | "expenses">("unpaid");
   const [onlyUninvoicedFilter, setOnlyUninvoicedFilter] = useState(false);
+  const [onlyArrearsFilter, setOnlyArrearsFilter] = useState(false);
 
   const [clients, setClients] = useState<Client[]>([]);
   const [staffList, setStaffList] = useState<StaffMember[]>([]);
@@ -427,7 +476,7 @@ export default function BusinessTrackerApp({
     reminderType: "Bill / Expense" as ReminderItem["reminderType"],
     category: "Rent & Premises",
     amount: "",
-    dueDate: new Date().toISOString().split("T")[0],
+    dueDate: getLocalTodayISO(),
     leadDays: 3,
     frequency: "Monthly" as ReminderFrequency,
     customDays: 14,
@@ -444,11 +493,9 @@ export default function BusinessTrackerApp({
     useState<PaymentAllocation>("Full Balance");
   const [paymentNoteInput, setPaymentNoteInput] = useState<string>("");
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("EFT");
-  const [paymentDate, setPaymentDate] = useState<string>(
-    new Date().toISOString().split("T")[0]
-  );
+  const [paymentDate, setPaymentDate] = useState<string>(getLocalTodayISO());
 
-  // Add Client Modal (Manual & CSV)
+  // Add Client Modal (Manual & CSV/Excel)
   const [showAddClientModal, setShowAddClientModal] = useState(false);
   const [clientModalMode, setClientModalMode] = useState<"manual" | "csv">("manual");
   const [importedCandidates, setImportedCandidates] = useState<
@@ -473,7 +520,7 @@ export default function BusinessTrackerApp({
     category: "Fuel & Equipment",
     staffName: "",
     amount: "",
-    date: new Date().toISOString().split("T")[0],
+    date: getLocalTodayISO(),
   });
 
   // Active vs Archived workspaces
@@ -661,6 +708,7 @@ export default function BusinessTrackerApp({
       setSelectedMonth(months[months.length - 1]);
     }
     setOnlyUninvoicedFilter(false);
+    setOnlyArrearsFilter(false);
     setReminderWidgetMinimized(false);
   };
 
@@ -914,12 +962,86 @@ export default function BusinessTrackerApp({
     setSelectedMonth(prevMonth);
   };
 
+  // Compute Arrears & Skipped Months per client across all prior months
+  const clientArrearsMap = useMemo(() => {
+    const map = new Map<string, ClientArrearsInfo>();
+    const byName = new Map<string, Client[]>();
+
+    clients.forEach((c) => {
+      const key = c.name.trim().toLowerCase();
+      const list = byName.get(key) || [];
+      list.push(c);
+      byName.set(key, list);
+    });
+
+    byName.forEach((records, key) => {
+      const priorRecords = records.filter((r) => r.billingMonth < selectedMonth);
+
+      // 1. Distinct prior months that still have an unpaid balance
+      const unpaidMonthSet = new Set<string>();
+      let unpaidPriorAmount = 0;
+
+      priorRecords.forEach((r) => {
+        if (r.status === "unpaid") {
+          unpaidMonthSet.add(r.billingMonth);
+          unpaidPriorAmount += r.expectedAmount;
+        }
+      });
+
+      const unpaidPriorMonths = Array.from(unpaidMonthSet).sort();
+
+      // 2. Skipped months for Monthly contract clients (gaps between earliest record & selectedMonth)
+      const skippedMonths: string[] = [];
+      const isMonthly = records.some((r) => r.serviceType === "Monthly");
+
+      if (isMonthly && priorRecords.length > 0) {
+        const recordedMonths = new Set(priorRecords.map((r) => r.billingMonth));
+        const earliestMonth = Array.from(recordedMonths).sort()[0];
+        const expectedSpan = getMonthsBetween(earliestMonth, selectedMonth);
+
+        expectedSpan.forEach((ym) => {
+          if (!recordedMonths.has(ym)) {
+            skippedMonths.push(ym);
+          }
+        });
+      }
+
+      map.set(key, {
+        unpaidPriorMonths,
+        unpaidPriorAmount,
+        skippedMonths,
+      });
+    });
+
+    return map;
+  }, [clients, selectedMonth]);
+
   // Filtered by Selected Month
   const monthClients = clients.filter((c) => c.billingMonth === selectedMonth);
   const unpaidClients = monthClients.filter((c) => c.status === "unpaid");
-  const displayedUnpaidClients = onlyUninvoicedFilter
-    ? unpaidClients.filter((c) => !c.invoiceSent)
-    : unpaidClients;
+
+  const clientsInArrearsCount = useMemo(() => {
+    return unpaidClients.filter((c) => {
+      const info = clientArrearsMap.get(c.name.trim().toLowerCase());
+      return (
+        info &&
+        (info.unpaidPriorMonths.length > 0 || info.skippedMonths.length > 0)
+      );
+    }).length;
+  }, [unpaidClients, clientArrearsMap]);
+
+  const displayedUnpaidClients = unpaidClients.filter((c) => {
+    if (onlyUninvoicedFilter && c.invoiceSent) return false;
+    if (onlyArrearsFilter) {
+      const info = clientArrearsMap.get(c.name.trim().toLowerCase());
+      const hasHistoryIssue =
+        info &&
+        (info.unpaidPriorMonths.length > 0 || info.skippedMonths.length > 0);
+      if (!hasHistoryIssue) return false;
+    }
+    return true;
+  });
+
   const paidClients = monthClients.filter((c) => c.status === "paid");
   const monthExpenses = expenses.filter((e) => e.billingMonth === selectedMonth);
 
@@ -1024,18 +1146,31 @@ export default function BusinessTrackerApp({
     return `In ${days} days`;
   };
 
-  // CSV Upload & Selection Handlers
+  // CSV & Excel (.xlsx / .xls) Upload Handlers
   const handleCSVFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setCsvFileName(file.name);
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const text = String(event.target?.result || "");
-      const parsed = parseClientCSV(text);
-      setImportedCandidates(parsed);
-    };
-    reader.readAsText(file);
+
+    const lowerName = file.name.toLowerCase();
+    if (lowerName.endsWith(".xlsx") || lowerName.endsWith(".xls")) {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        const data = new Uint8Array(event.target?.result as ArrayBuffer);
+        const workbook = XLSX.read(data, { type: "array" });
+        const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+        const csvText = XLSX.utils.sheet_to_csv(firstSheet);
+        setImportedCandidates(parseClientCSV(csvText));
+      };
+      reader.readAsArrayBuffer(file);
+    } else {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        const text = String(event.target?.result || "");
+        setImportedCandidates(parseClientCSV(text));
+      };
+      reader.readAsText(file);
+    }
   };
 
   const handleDownloadSampleCSV = () => {
@@ -1120,7 +1255,7 @@ export default function BusinessTrackerApp({
         title: rem.title,
         category: rem.category,
         amount: rem.amount,
-        date: new Date().toISOString().split("T")[0],
+        date: getLocalTodayISO(),
       });
     }
 
@@ -1184,7 +1319,7 @@ export default function BusinessTrackerApp({
       reminderType: "Bill / Expense",
       category: "Rent & Premises",
       amount: "",
-      dueDate: new Date().toISOString().split("T")[0],
+      dueDate: getLocalTodayISO(),
       leadDays: 3,
       frequency: "Monthly",
       customDays: 14,
@@ -1193,26 +1328,66 @@ export default function BusinessTrackerApp({
     setReminderWidgetMinimized(false);
   };
 
-  // Close Current Month & Roll Over
+  // Backward & Forward Rollover
   const handleCloseAndRolloverMonth = async () => {
-    if (!activeWorkspace) return;
+    if (!activeWorkspace || !rolloverTargetMonth || rolloverTargetMonth === selectedMonth) {
+      return;
+    }
     setSaving(true);
-    const nextMonth = getNextMonth(selectedMonth);
+    setDbError(null);
 
-    if (!currentAvailableMonths.includes(nextMonth)) {
-      const nextMonthPayload: Array<Record<string, unknown>> = [];
-      const seenClientNames = new Set<string>();
+    const targetMonth = rolloverTargetMonth;
+    const isBackward = targetMonth < selectedMonth;
 
+    const existingTargetNames = new Set(
+      clients
+        .filter((c) => c.billingMonth === targetMonth)
+        .map((c) => c.name.trim().toLowerCase())
+    );
+
+    const targetPayload: Array<Record<string, unknown>> = [];
+    const seenClientNames = new Set<string>();
+
+    if (isBackward) {
+      monthClients.forEach((c) => {
+        const key = c.name.trim().toLowerCase();
+        if (seenClientNames.has(key) || existingTargetNames.has(key)) return;
+        seenClientNames.add(key);
+
+        const rate = c.baseMonthlyRate > 0 ? c.baseMonthlyRate : c.expectedAmount;
+
+        targetPayload.push({
+          workspace_id: activeWorkspace.id,
+          billing_month: targetMonth,
+          name: c.name,
+          phone: c.phone,
+          email: c.email,
+          preferred_contact: c.preferredContact,
+          base_monthly_rate: rate,
+          expected_amount: rate,
+          amount_paid: 0,
+          credit_balance: 0,
+          payment_note: `Copied back from ${formatMonthLabel(selectedMonth)}`,
+          service_type: c.serviceType,
+          invoice_sent: false,
+          reminder_sent: false,
+          status: "unpaid",
+        });
+      });
+    } else {
       unpaidClients.forEach((c) => {
-        seenClientNames.add(c.name.toLowerCase());
+        const key = c.name.trim().toLowerCase();
+        if (seenClientNames.has(key) || existingTargetNames.has(key)) return;
+        seenClientNames.add(key);
+
         const isMonthly = c.serviceType === "Monthly";
         const newExpected = isMonthly
           ? c.baseMonthlyRate + c.expectedAmount
           : c.expectedAmount;
 
-        nextMonthPayload.push({
+        targetPayload.push({
           workspace_id: activeWorkspace.id,
-          billing_month: nextMonth,
+          billing_month: targetMonth,
           name: c.name,
           phone: c.phone,
           email: c.email,
@@ -1235,15 +1410,16 @@ export default function BusinessTrackerApp({
 
       paidClients.forEach((c) => {
         if (c.serviceType !== "Monthly") return;
-        if (seenClientNames.has(c.name.toLowerCase())) return;
-        seenClientNames.add(c.name.toLowerCase());
+        const key = c.name.trim().toLowerCase();
+        if (seenClientNames.has(key) || existingTargetNames.has(key)) return;
+        seenClientNames.add(key);
 
         const credit = c.creditBalance || 0;
         const netDue = Math.max(0, c.baseMonthlyRate - credit);
 
-        nextMonthPayload.push({
+        targetPayload.push({
           workspace_id: activeWorkspace.id,
-          billing_month: nextMonth,
+          billing_month: targetMonth,
           name: c.name,
           phone: c.phone,
           email: c.email,
@@ -1263,37 +1439,46 @@ export default function BusinessTrackerApp({
           reminder_sent: false,
           status: netDue === 0 ? "paid" : "unpaid",
           payment_method: netDue === 0 ? c.paymentMethod || "EFT" : null,
-          paid_date: netDue === 0 ? `${nextMonth}-01` : null,
+          paid_date: netDue === 0 ? `${targetMonth}-01` : null,
         });
       });
-
-      if (nextMonthPayload.length > 0) {
-        await supabase.from("clients").insert(nextMonthPayload);
-      }
-
-      const updatedMonths = Array.from(
-        new Set([...activeWorkspace.availableMonths, nextMonth])
-      ).sort();
-
-      await supabase
-        .from("workspaces")
-        .update({ available_months: updatedMonths })
-        .eq("id", activeWorkspace.id);
-
-      setWorkspaces((prev) =>
-        prev.map((w) =>
-          w.id === activeWorkspace.id ? { ...w, availableMonths: updatedMonths } : w
-        )
-      );
     }
 
+    const CHUNK_SIZE = 100;
+    for (let i = 0; i < targetPayload.length; i += CHUNK_SIZE) {
+      const chunk = targetPayload.slice(i, i + CHUNK_SIZE);
+      const { error } = await supabase.from("clients").insert(chunk);
+      if (error) {
+        setSaving(false);
+        setDbError(`Rollover stopped at row ${i + 1}: ${error.message}`);
+        return;
+      }
+    }
+
+    const updatedMonths = Array.from(
+      new Set([...activeWorkspace.availableMonths, targetMonth])
+    ).sort();
+
     await supabase
-      .from("staff_members")
-      .update({ paid_this_cycle: false })
-      .eq("workspace_id", activeWorkspace.id);
+      .from("workspaces")
+      .update({ available_months: updatedMonths })
+      .eq("id", activeWorkspace.id);
+
+    setWorkspaces((prev) =>
+      prev.map((w) =>
+        w.id === activeWorkspace.id ? { ...w, availableMonths: updatedMonths } : w
+      )
+    );
+
+    if (!isBackward) {
+      await supabase
+        .from("staff_members")
+        .update({ paid_this_cycle: false })
+        .eq("workspace_id", activeWorkspace.id);
+    }
 
     await fetchWorkspaceRecords(activeWorkspace.id);
-    setSelectedMonth(nextMonth);
+    setSelectedMonth(targetMonth);
     setReminderWidgetMinimized(false);
     setShowRolloverModal(false);
     setActiveTab("unpaid");
@@ -1328,7 +1513,7 @@ export default function BusinessTrackerApp({
     setActualPaidInput(String(client.expectedAmount));
     setAllocationType("Full Balance");
     setPaymentNoteInput("");
-    setPaymentDate(new Date().toISOString().split("T")[0]);
+    setPaymentDate(getLocalTodayISO());
   };
 
   const handleConfirmPayment = async () => {
@@ -1418,11 +1603,19 @@ export default function BusinessTrackerApp({
   const openWhatsApp = async (client: Client, type: "reminder" | "receipt") => {
     const cleanPhone = client.phone.replace(/\D/g, "");
     const wsName = activeWorkspace?.name || "Our Team";
+    const arrears = clientArrearsMap.get(client.name.trim().toLowerCase());
+    const arrearsNote =
+      arrears && arrears.unpaidPriorMonths.length > 0
+        ? ` (including ${arrears.unpaidPriorMonths.length} prior unpaid month${
+            arrears.unpaidPriorMonths.length > 1 ? "s" : ""
+          })`
+        : "";
+
     const message =
       type === "reminder"
         ? `Hi ${client.name}, friendly reminder from ${wsName} regarding your balance of R${client.expectedAmount} for ${formatMonthLabel(
             selectedMonth
-          )}. Please send proof of payment once settled. Thank you!`
+          )}${arrearsNote}. Please send proof of payment once settled. Thank you!`
         : `Hi ${client.name}, thank you! We confirm receipt of your R${client.amountPaid} payment via ${client.paymentMethod} on ${formatDisplayDate(
             client.paidDate
           )} for ${wsName}.`;
@@ -1445,6 +1638,14 @@ export default function BusinessTrackerApp({
 
   const openEmail = async (client: Client, type: "reminder" | "receipt") => {
     const wsName = activeWorkspace?.name || "Our Team";
+    const arrears = clientArrearsMap.get(client.name.trim().toLowerCase());
+    const arrearsNote =
+      arrears && arrears.unpaidPriorMonths.length > 0
+        ? ` (including ${arrears.unpaidPriorMonths.length} prior unpaid month${
+            arrears.unpaidPriorMonths.length > 1 ? "s" : ""
+          })`
+        : "";
+
     const subject =
       type === "reminder"
         ? `Payment Reminder (${formatMonthLabel(selectedMonth)}) - ${wsName}`
@@ -1453,7 +1654,7 @@ export default function BusinessTrackerApp({
       type === "reminder"
         ? `Hi ${client.name},\n\nThis is a friendly reminder regarding your outstanding amount of R${client.expectedAmount} for ${formatMonthLabel(
             selectedMonth
-          )} with ${wsName}.\n\nKind regards,\n${wsName}`
+          )}${arrearsNote} with ${wsName}.\n\nKind regards,\n${wsName}`
         : `Hi ${client.name},\n\nThank you for your payment of R${client.amountPaid} received via ${client.paymentMethod} on ${formatDisplayDate(
             client.paidDate
           )}.\n\nKind regards,\n${wsName}`;
@@ -1490,7 +1691,7 @@ export default function BusinessTrackerApp({
         staff_id: staff.id,
         staff_name: staff.name,
         amount: staff.defaultWage,
-        date: new Date().toISOString().split("T")[0],
+        date: getLocalTodayISO(),
       });
     } else {
       await supabase
@@ -1645,7 +1846,7 @@ export default function BusinessTrackerApp({
       category: "Fuel & Equipment",
       staffName: "",
       amount: "",
-      date: new Date().toISOString().split("T")[0],
+      date: getLocalTodayISO(),
     });
     setSlipFallbackText(null);
     setShowAddExpenseModal(false);
@@ -1881,12 +2082,13 @@ export default function BusinessTrackerApp({
                     type="button"
                     onClick={() => {
                       setShowActionsMenu(false);
+                      setRolloverTargetMonth(getNextMonth(selectedMonth));
                       setShowRolloverModal(true);
                     }}
                     className="w-full text-left px-3.5 py-2 text-xs font-semibold text-[#2E6F40] hover:bg-[#2E6F40]/[0.07] flex items-center gap-2.5 transition"
                   >
                     <ArrowRightCircle className="w-4 h-4 shrink-0" />
-                    Close & Roll Over Month
+                    Copy / Roll Over Month...
                   </button>
 
                   <button
@@ -2192,6 +2394,22 @@ export default function BusinessTrackerApp({
               {/* Action Buttons */}
               {activeTab !== "expenses" ? (
                 <div className="flex flex-wrap gap-2">
+                  {activeTab === "unpaid" && clientsInArrearsCount > 0 && (
+                    <button
+                      onClick={() => setOnlyArrearsFilter(!onlyArrearsFilter)}
+                      className={`px-3.5 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 border transition ${
+                        onlyArrearsFilter
+                          ? "bg-[#FF3B30] text-white border-[#FF3B30]"
+                          : "bg-[#FFF5F5] border-[#FF3B30]/25 text-[#9B1C1C] hover:bg-[#FFEBEB]"
+                      }`}
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      {onlyArrearsFilter
+                        ? `Showing Arrears (${clientsInArrearsCount})`
+                        : `In Arrears (${clientsInArrearsCount})`}
+                    </button>
+                  )}
+
                   {activeTab === "unpaid" && (
                     <button
                       onClick={() => setOnlyUninvoicedFilter(!onlyUninvoicedFilter)}
@@ -2278,141 +2496,189 @@ export default function BusinessTrackerApp({
               <div className="space-y-3">
                 {displayedUnpaidClients.length === 0 ? (
                   <div className="bg-white rounded-3xl p-10 text-center border border-black/[0.06] text-sm text-[#86868B]">
-                    {onlyUninvoicedFilter
+                    {onlyArrearsFilter
+                      ? "No clients with prior arrears or skipped months."
+                      : onlyUninvoicedFilter
                       ? "All unpaid clients have already received their invoices."
                       : `No unpaid clients for ${formatMonthLabel(selectedMonth)}.`}
                   </div>
                 ) : (
-                  displayedUnpaidClients.map((client) => (
-                    <div
-                      key={client.id}
-                      className="bg-white rounded-3xl p-5 border border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] hover:border-black/[0.12] transition flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                    >
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <h3 className="font-semibold text-base text-[#1D1D1F]">
-                            {client.name}
-                          </h3>
-                          <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#F5F5F7] text-[#6E6E73]">
-                            {client.serviceType}
-                          </span>
-                        </div>
+                  displayedUnpaidClients.map((client) => {
+                    const arrearsInfo = clientArrearsMap.get(
+                      client.name.trim().toLowerCase()
+                    );
+                    const unpaidCount = arrearsInfo?.unpaidPriorMonths.length || 0;
+                    const skippedCount = arrearsInfo?.skippedMonths.length || 0;
 
-                        <div className="flex items-center gap-2 mt-1">
-                          {editingPriceId === client.id ? (
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-sm font-semibold">R</span>
-                              <input
-                                type="number"
-                                value={tempPriceValue}
-                                onChange={(e) => setTempPriceValue(e.target.value)}
-                                className="w-24 border border-[#0071E3] rounded-xl px-2.5 py-1 text-sm font-semibold focus:outline-none"
-                                autoFocus
-                              />
-                              <button
-                                onClick={() => saveClientPrice(client.id)}
-                                className="text-xs bg-[#0071E3] text-white px-3 py-1 rounded-full font-medium"
+                    return (
+                      <div
+                        key={client.id}
+                        className="bg-white rounded-3xl p-5 border border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] hover:border-black/[0.12] transition flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                      >
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="font-semibold text-base text-[#1D1D1F]">
+                              {client.name}
+                            </h3>
+                            <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#F5F5F7] text-[#6E6E73]">
+                              {client.serviceType}
+                            </span>
+
+                            {/* Months in Arrears Badge */}
+                            {unpaidCount > 0 && (
+                              <span
+                                title={`Unpaid in: ${arrearsInfo!.unpaidPriorMonths
+                                  .map(formatMonthLabel)
+                                  .join(", ")}`}
+                                className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-[#FF3B30]/12 text-[#B91C1C] flex items-center gap-1"
                               >
-                                Save
-                              </button>
-                              <button
-                                onClick={() => setEditingPriceId(null)}
-                                className="text-xs text-[#6E6E73] px-1.5"
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                {unpaidCount}{" "}
+                                {unpaidCount === 1 ? "month" : "months"} in arrears (
+                                {arrearsInfo!.unpaidPriorMonths
+                                  .map(formatShortMonth)
+                                  .join(", ")}
+                                {arrearsInfo!.unpaidPriorAmount > 0
+                                  ? ` · R${arrearsInfo!.unpaidPriorAmount.toLocaleString()} prior`
+                                  : ""}
+                                )
+                              </span>
+                            )}
+
+                            {/* Skipped Months Badge */}
+                            {skippedCount > 0 && (
+                              <span
+                                title={`No billing record found for: ${arrearsInfo!.skippedMonths
+                                  .map(formatMonthLabel)
+                                  .join(", ")}`}
+                                className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-[#FF9500]/15 text-[#B25000]"
                               >
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <>
-                              <p className="text-sm font-semibold text-[#1D1D1F] tabular-nums">
-                                R{client.expectedAmount.toLocaleString()}{" "}
-                                <span className="font-normal text-[#86868B] text-xs">
-                                  due
-                                </span>
-                              </p>
-                              <button
-                                onClick={() => {
-                                  setEditingPriceId(client.id);
-                                  setTempPriceValue(String(client.expectedAmount));
-                                }}
-                                className="text-[11px] font-medium text-[#6E6E73] hover:text-[#1D1D1F] flex items-center gap-1 bg-[#F5F5F7] px-2.5 py-0.5 rounded-full transition"
-                              >
-                                <Pencil className="w-3 h-3" />
-                                Edit
-                              </button>
-                            </>
+                                {skippedCount}{" "}
+                                {skippedCount === 1 ? "month" : "months"} skipped (
+                                {arrearsInfo!.skippedMonths
+                                  .map(formatShortMonth)
+                                  .join(", ")}
+                                )
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-2 mt-1">
+                            {editingPriceId === client.id ? (
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-sm font-semibold">R</span>
+                                <input
+                                  type="number"
+                                  value={tempPriceValue}
+                                  onChange={(e) => setTempPriceValue(e.target.value)}
+                                  className="w-24 border border-[#0071E3] rounded-xl px-2.5 py-1 text-sm font-semibold focus:outline-none"
+                                  autoFocus
+                                />
+                                <button
+                                  onClick={() => saveClientPrice(client.id)}
+                                  className="text-xs bg-[#0071E3] text-white px-3 py-1 rounded-full font-medium"
+                                >
+                                  Save
+                                </button>
+                                <button
+                                  onClick={() => setEditingPriceId(null)}
+                                  className="text-xs text-[#6E6E73] px-1.5"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <>
+                                <p className="text-sm font-semibold text-[#1D1D1F] tabular-nums">
+                                  R{client.expectedAmount.toLocaleString()}{" "}
+                                  <span className="font-normal text-[#86868B] text-xs">
+                                    due
+                                  </span>
+                                </p>
+                                <button
+                                  onClick={() => {
+                                    setEditingPriceId(client.id);
+                                    setTempPriceValue(String(client.expectedAmount));
+                                  }}
+                                  className="text-[11px] font-medium text-[#6E6E73] hover:text-[#1D1D1F] flex items-center gap-1 bg-[#F5F5F7] px-2.5 py-0.5 rounded-full transition"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  Edit
+                                </button>
+                              </>
+                            )}
+                          </div>
+
+                          {client.paymentNote && (
+                            <p className="text-xs text-[#C93400] mt-1 font-medium">
+                              {client.paymentNote}
+                            </p>
                           )}
+
+                          <div className="flex flex-wrap items-center gap-2 mt-3">
+                            <button
+                              onClick={() =>
+                                toggleClientFlag(client.id, "invoiceSent")
+                              }
+                              className={`text-xs px-3 py-1 rounded-full flex items-center gap-1.5 transition ${
+                                client.invoiceSent
+                                  ? "bg-[#34C759]/15 text-[#248A3D] font-semibold"
+                                  : "bg-[#F5F5F7] text-[#6E6E73] hover:text-[#1D1D1F]"
+                              }`}
+                            >
+                              <FileText className="w-3.5 h-3.5" />
+                              {client.invoiceSent
+                                ? "Invoice Sent ✓"
+                                : "Invoice Not Sent"}
+                            </button>
+
+                            <button
+                              onClick={() =>
+                                toggleClientFlag(client.id, "reminderSent")
+                              }
+                              className={`text-xs px-3 py-1 rounded-full flex items-center gap-1.5 transition ${
+                                client.reminderSent
+                                  ? "bg-[#FF9500]/15 text-[#B25000] font-semibold"
+                                  : "bg-[#F5F5F7] text-[#6E6E73] hover:text-[#1D1D1F]"
+                              }`}
+                            >
+                              <Bell className="w-3.5 h-3.5" />
+                              {client.reminderSent
+                                ? "Reminder Sent ✓"
+                                : "No Reminder"}
+                            </button>
+                          </div>
                         </div>
 
-                        {client.paymentNote && (
-                          <p className="text-xs text-[#C93400] mt-1 font-medium">
-                            {client.paymentNote}
-                          </p>
-                        )}
-
-                        <div className="flex flex-wrap items-center gap-2 mt-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {client.phone && client.phone !== "27" && (
+                            <button
+                              onClick={() => openWhatsApp(client, "reminder")}
+                              className="px-3.5 py-2 rounded-full bg-[#34C759]/12 text-[#248A3D] hover:bg-[#34C759]/20 text-xs font-semibold flex items-center gap-1.5 transition"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" />
+                              WhatsApp
+                            </button>
+                          )}
+                          {client.email && (
+                            <button
+                              onClick={() => openEmail(client, "reminder")}
+                              className="px-3.5 py-2 rounded-full bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED] text-xs font-semibold flex items-center gap-1.5 transition"
+                            >
+                              <Mail className="w-3.5 h-3.5" />
+                              Email
+                            </button>
+                          )}
                           <button
-                            onClick={() =>
-                              toggleClientFlag(client.id, "invoiceSent")
-                            }
-                            className={`text-xs px-3 py-1 rounded-full flex items-center gap-1.5 transition ${
-                              client.invoiceSent
-                                ? "bg-[#34C759]/15 text-[#248A3D] font-semibold"
-                                : "bg-[#F5F5F7] text-[#6E6E73] hover:text-[#1D1D1F]"
-                            }`}
+                            onClick={() => openPaymentModal(client)}
+                            className="px-4 py-2 rounded-full bg-[#2E6F40] text-white hover:opacity-90 text-xs font-semibold transition"
                           >
-                            <FileText className="w-3.5 h-3.5" />
-                            {client.invoiceSent
-                              ? "Invoice Sent ✓"
-                              : "Invoice Not Sent"}
-                          </button>
-
-                          <button
-                            onClick={() =>
-                              toggleClientFlag(client.id, "reminderSent")
-                            }
-                            className={`text-xs px-3 py-1 rounded-full flex items-center gap-1.5 transition ${
-                              client.reminderSent
-                                ? "bg-[#FF9500]/15 text-[#B25000] font-semibold"
-                                : "bg-[#F5F5F7] text-[#6E6E73] hover:text-[#1D1D1F]"
-                            }`}
-                          >
-                            <Bell className="w-3.5 h-3.5" />
-                            {client.reminderSent
-                              ? "Reminder Sent ✓"
-                              : "No Reminder"}
+                            Mark Paid
                           </button>
                         </div>
                       </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        {client.phone && client.phone !== "27" && (
-                          <button
-                            onClick={() => openWhatsApp(client, "reminder")}
-                            className="px-3.5 py-2 rounded-full bg-[#34C759]/12 text-[#248A3D] hover:bg-[#34C759]/20 text-xs font-semibold flex items-center gap-1.5 transition"
-                          >
-                            <MessageCircle className="w-3.5 h-3.5" />
-                            WhatsApp
-                          </button>
-                        )}
-                        {client.email && (
-                          <button
-                            onClick={() => openEmail(client, "reminder")}
-                            className="px-3.5 py-2 rounded-full bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED] text-xs font-semibold flex items-center gap-1.5 transition"
-                          >
-                            <Mail className="w-3.5 h-3.5" />
-                            Email
-                          </button>
-                        )}
-                        <button
-                          onClick={() => openPaymentModal(client)}
-                          className="px-4 py-2 rounded-full bg-[#2E6F40] text-white hover:opacity-90 text-xs font-semibold transition"
-                        >
-                          Mark Paid
-                        </button>
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             )}
@@ -2823,7 +3089,6 @@ export default function BusinessTrackerApp({
               </button>
             </div>
 
-            {/* 1. Edit Company Name & Invoice Run Day */}
             <form onSubmit={handleUpdateWorkspaceDetails} className="space-y-3">
               <div>
                 <label className="block text-xs font-medium text-[#6E6E73] mb-1">
@@ -2858,7 +3123,6 @@ export default function BusinessTrackerApp({
               </button>
             </form>
 
-            {/* 2. Archive Workspace */}
             <div className="pt-4 border-t border-black/[0.06] space-y-2">
               <h4 className="text-xs font-semibold text-[#1D1D1F]">
                 Archive Workspace
@@ -2879,7 +3143,6 @@ export default function BusinessTrackerApp({
               </button>
             </div>
 
-            {/* 3. Restore Archived Workspaces (if any exist) */}
             {archivedWorkspaces.length > 0 && (
               <div className="pt-4 border-t border-black/[0.06] space-y-2">
                 <h4 className="text-xs font-semibold text-[#1D1D1F]">
@@ -2908,7 +3171,6 @@ export default function BusinessTrackerApp({
               </div>
             )}
 
-            {/* 4. Permanent Delete */}
             <div className="pt-4 border-t border-black/[0.06] space-y-2.5">
               <h4 className="text-xs font-semibold text-[#FF3B30]">
                 Permanently Delete Workspace
@@ -2942,7 +3204,7 @@ export default function BusinessTrackerApp({
         </div>
       )}
 
-      {/* MODAL: ADD CLIENT (MANUAL OR CSV / SPREADSHEET IMPORT) */}
+      {/* MODAL: ADD CLIENT (MANUAL OR CSV / EXCEL SPREADSHEET IMPORT) */}
       {showAddClientModal && (
         <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-3xl max-w-lg w-full p-6 space-y-4 border border-black/[0.08] shadow-2xl max-h-[90vh] overflow-y-auto">
@@ -2979,7 +3241,7 @@ export default function BusinessTrackerApp({
                 }`}
               >
                 <FileSpreadsheet className="w-3.5 h-3.5 text-[#2E6F40]" />
-                Import CSV / Spreadsheet
+                Import CSV / Excel
               </button>
             </div>
 
@@ -3056,7 +3318,7 @@ export default function BusinessTrackerApp({
                   <Upload className="w-6 h-6 text-[#0071E3] mx-auto" />
                   <div>
                     <p className="text-xs font-semibold text-[#1D1D1F]">
-                      Upload a .CSV file from QuickBooks, Google Sheets, or Excel
+                      Upload a .CSV or .XLSX file from QuickBooks, Google Sheets, or Excel
                     </p>
                     <p className="text-[11px] text-[#6E6E73] mt-0.5">
                       Automatically reads Name, Address, Phone, Email, Payment Amounts & Dates.
@@ -3065,10 +3327,10 @@ export default function BusinessTrackerApp({
 
                   <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                     <label className="cursor-pointer px-4 py-2 rounded-full bg-[#0071E3] text-white text-xs font-semibold hover:opacity-90 transition">
-                      {csvFileName ? "Choose Different CSV" : "Select CSV File"}
+                      {csvFileName ? "Choose Different File" : "Select CSV or Excel File"}
                       <input
                         type="file"
-                        accept=".csv,text/csv"
+                        accept=".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                         className="hidden"
                         onChange={handleCSVFileUpload}
                       />
@@ -3131,7 +3393,11 @@ export default function BusinessTrackerApp({
 
                           <div className="text-right shrink-0">
                             <p className="text-xs font-semibold text-[#1D1D1F] tabular-nums">
-                              R{item.amountPaid.toLocaleString()}
+                              R
+                              {(item.status === "paid"
+                                ? item.amountPaid
+                                : item.expectedAmount
+                              ).toLocaleString()}
                             </p>
                             <span
                               className={`text-[10px] font-semibold ${
@@ -3436,13 +3702,13 @@ export default function BusinessTrackerApp({
         </div>
       )}
 
-      {/* MONTH ROLLOVER CONFIRMATION MODAL */}
+      {/* MONTH ROLLOVER (BACKWARD & FORWARD) MODAL */}
       {showRolloverModal && (
         <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 border border-black/[0.08] shadow-2xl">
             <div className="flex items-center justify-between">
-              <h3 className="font-semibold text-lg">
-                Close {formatMonthLabel(selectedMonth)}?
+              <h3 className="font-semibold text-lg text-[#1D1D1F]">
+                Roll Over From {formatMonthLabel(selectedMonth)}
               </h3>
               <button
                 onClick={() => setShowRolloverModal(false)}
@@ -3452,22 +3718,89 @@ export default function BusinessTrackerApp({
               </button>
             </div>
 
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setRolloverTargetMonth(getPreviousMonth(selectedMonth))}
+                className={`py-2.5 px-3 rounded-2xl text-xs font-semibold border transition text-left ${
+                  rolloverTargetMonth === getPreviousMonth(selectedMonth)
+                    ? "bg-[#1D1D1F] text-white border-[#1D1D1F]"
+                    : "bg-[#F5F5F7] text-[#1D1D1F] border-black/[0.06] hover:bg-[#E8E8ED]"
+                }`}
+              >
+                <span className="block text-[10px] opacity-70">← Previous Month</span>
+                {formatMonthLabel(getPreviousMonth(selectedMonth))}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setRolloverTargetMonth(getNextMonth(selectedMonth))}
+                className={`py-2.5 px-3 rounded-2xl text-xs font-semibold border transition text-left ${
+                  rolloverTargetMonth === getNextMonth(selectedMonth)
+                    ? "bg-[#2E6F40] text-white border-[#2E6F40]"
+                    : "bg-[#F5F5F7] text-[#1D1D1F] border-black/[0.06] hover:bg-[#E8E8ED]"
+                }`}
+              >
+                <span className="block text-[10px] opacity-70">Next Month →</span>
+                {formatMonthLabel(getNextMonth(selectedMonth))}
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Or Pick Any Target Month
+              </label>
+              <input
+                type="month"
+                value={rolloverTargetMonth}
+                onChange={(e) => setRolloverTargetMonth(e.target.value)}
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-sm"
+              />
+            </div>
+
             <div className="bg-[#F5F5F7] rounded-2xl p-4 text-xs space-y-2 text-[#6E6E73]">
-              <p>
-                <strong className="text-[#1D1D1F]">1. Archive Current Month:</strong>{" "}
-                All {paidClients.length} paid receipts and {monthExpenses.length}{" "}
-                expenses stay archived under {formatMonthLabel(selectedMonth)}.
-              </p>
-              <p>
-                <strong className="text-[#1D1D1F]">2. Renew Monthly Clients:</strong>{" "}
-                Monthly contract clients appear in{" "}
-                {formatMonthLabel(getNextMonth(selectedMonth))} as Unpaid with reset
-                badges.
-              </p>
-              <p>
-                <strong className="text-[#1D1D1F]">3. Carry Arrears & Credits:</strong>{" "}
-                Unpaid balances carry forward and advance credits deduct automatically.
-              </p>
+              {rolloverTargetMonth < selectedMonth ? (
+                <>
+                  <p>
+                    <strong className="text-[#1D1D1F]">
+                      Backward Copy ({formatMonthLabel(selectedMonth)} →{" "}
+                      {formatMonthLabel(rolloverTargetMonth)}):
+                    </strong>{" "}
+                    Copies all {monthClients.length} clients into{" "}
+                    <strong className="text-[#1D1D1F]">
+                      {formatMonthLabel(rolloverTargetMonth)}
+                    </strong>{" "}
+                    as <strong>Unpaid</strong> at their base rate so you can
+                    record historical payments.
+                  </p>
+                  <p>
+                    <strong className="text-[#1D1D1F]">Duplicate Protection:</strong>{" "}
+                    Any client already listed in{" "}
+                    {formatMonthLabel(rolloverTargetMonth)} is automatically skipped.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p>
+                    <strong className="text-[#1D1D1F]">
+                      1. Archive Current Month:
+                    </strong>{" "}
+                    All {paidClients.length} paid receipts and {monthExpenses.length}{" "}
+                    expenses stay archived under {formatMonthLabel(selectedMonth)}.
+                  </p>
+                  <p>
+                    <strong className="text-[#1D1D1F]">
+                      2. Renew & Carry Forward:
+                    </strong>{" "}
+                    Monthly contracts renew in{" "}
+                    <strong className="text-[#1D1D1F]">
+                      {formatMonthLabel(rolloverTargetMonth)}
+                    </strong>
+                    , unpaid balances carry forward, and advance credits deduct
+                    automatically.
+                  </p>
+                </>
+              )}
             </div>
 
             <div className="flex gap-2">
@@ -3479,12 +3812,16 @@ export default function BusinessTrackerApp({
               </button>
               <button
                 onClick={handleCloseAndRolloverMonth}
-                disabled={saving}
+                disabled={
+                  saving ||
+                  !rolloverTargetMonth ||
+                  rolloverTargetMonth === selectedMonth
+                }
                 className="flex-1 py-2.5 rounded-full bg-[#2E6F40] disabled:opacity-50 text-white text-xs font-semibold"
               >
                 {saving
-                  ? "Rolling Over..."
-                  : `Start ${formatMonthLabel(getNextMonth(selectedMonth))}`}
+                  ? "Copying Clients..."
+                  : `Roll Over to ${formatMonthLabel(rolloverTargetMonth)}`}
               </button>
             </div>
           </div>
