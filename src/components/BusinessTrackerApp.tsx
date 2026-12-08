@@ -42,6 +42,7 @@ import {
   MoreHorizontal,
   Search,
   ArrowDown,
+  MapPin,
 } from "lucide-react";
 
 type PaymentMethod = "EFT" | "eWallet" | "Cash";
@@ -72,6 +73,7 @@ interface Client {
   workspaceId: string;
   billingMonth: string;
   name: string;
+  address: string;
   phone: string;
   email: string;
   preferredContact: ContactChannel;
@@ -98,6 +100,7 @@ interface ImportedClientCandidate {
   tempId: string;
   selected: boolean;
   name: string;
+  address: string;
   phone: string;
   email: string;
   expectedAmount: number;
@@ -241,6 +244,41 @@ const normalizeSAPhone = (raw: string): string => {
   return digits;
 };
 
+const formatDisplayPhone = (phone: string): string => {
+  const digits = (phone || "").replace(/\D/g, "");
+  if (!digits || digits === "27") return "";
+  if (digits.startsWith("27") && digits.length === 11) {
+    return `0${digits.slice(2, 4)} ${digits.slice(4, 7)} ${digits.slice(7)}`;
+  }
+  return phone;
+};
+
+// Extract separate Name and Address whether stored in separate columns or as "Name (Address)"
+const splitNameAndAddress = (
+  rawName: string,
+  rawAddress?: string | null
+): { cleanName: string; cleanAddress: string } => {
+  const trimmedName = (rawName || "").trim();
+  const trimmedAddr = (rawAddress || "").trim();
+  if (trimmedAddr) {
+    return { cleanName: trimmedName, cleanAddress: trimmedAddr };
+  }
+  const parenMatch = trimmedName.match(/^(.+?)\s*\(([^()]+)\)\s*$/);
+  if (parenMatch) {
+    return {
+      cleanName: parenMatch[1].trim(),
+      cleanAddress: parenMatch[2].trim(),
+    };
+  }
+  return { cleanName: trimmedName, cleanAddress: "" };
+};
+
+const combineNameAndAddress = (name: string, address: string): string => {
+  const n = name.trim();
+  const a = address.trim();
+  return a ? `${n} (${a})` : n;
+};
+
 const normalizePaymentDate = (raw: string): string => {
   const trimmed = (raw || "").trim();
   if (!trimmed) return getLocalTodayISO();
@@ -333,8 +371,8 @@ const parseClientCSV = (csvText: string): ImportedClientCandidate[] => {
       const rawName = (cols[nameIdx] || "").trim();
       if (!rawName) return null;
 
-      const address = addressIdx !== -1 ? (cols[addressIdx] || "").trim() : "";
-      const displayName = address ? `${rawName} (${address})` : rawName;
+      const parsedAddress = addressIdx !== -1 ? (cols[addressIdx] || "").trim() : "";
+      const { cleanName, cleanAddress } = splitNameAndAddress(rawName, parsedAddress);
       const phone = normalizeSAPhone(cols[phoneIdx] || "");
       const email = (cols[emailIdx] || "").trim();
 
@@ -380,7 +418,8 @@ const parseClientCSV = (csvText: string): ImportedClientCandidate[] => {
       return {
         tempId: `imp-${Date.now()}-${index}`,
         selected: true,
-        name: displayName,
+        name: cleanName,
+        address: cleanAddress,
         phone,
         email,
         expectedAmount,
@@ -489,9 +528,17 @@ export default function BusinessTrackerApp({
     customDays: 14,
   });
 
-  // Inline price editing state
-  const [editingPriceId, setEditingPriceId] = useState<string | null>(null);
-  const [tempPriceValue, setTempPriceValue] = useState<string>("");
+  // Full Client Edit Modal State (Name, Address, Phone, Email, Rate, Service Type)
+  const [editingClient, setEditingClient] = useState<Client | null>(null);
+  const [editClientForm, setEditClientForm] = useState({
+    name: "",
+    address: "",
+    phone: "",
+    email: "",
+    preferredContact: "WhatsApp" as ContactChannel,
+    expectedAmount: "",
+    serviceType: "Monthly" as "Monthly" | "Ad-Hoc",
+  });
 
   // Payment Modal State
   const [payingClient, setPayingClient] = useState<Client | null>(null);
@@ -511,6 +558,7 @@ export default function BusinessTrackerApp({
   const [csvFileName, setCsvFileName] = useState<string>("");
   const [newClientForm, setNewClientForm] = useState({
     name: "",
+    address: "",
     phone: "",
     email: "",
     preferredContact: "WhatsApp" as ContactChannel,
@@ -621,26 +669,30 @@ export default function BusinessTrackerApp({
     if (expensesRes.error) setDbError(expensesRes.error.message);
 
     setClients(
-      (clientsRes.data || []).map((c) => ({
-        id: c.id,
-        workspaceId: c.workspace_id,
-        billingMonth: c.billing_month,
-        name: c.name,
-        phone: c.phone || "",
-        email: c.email || "",
-        preferredContact: (c.preferred_contact || "WhatsApp") as ContactChannel,
-        baseMonthlyRate: Number(c.base_monthly_rate) || 0,
-        expectedAmount: Number(c.expected_amount) || 0,
-        amountPaid: Number(c.amount_paid) || 0,
-        creditBalance: Number(c.credit_balance) || 0,
-        paymentNote: c.payment_note || undefined,
-        serviceType: (c.service_type || "Monthly") as "Monthly" | "Ad-Hoc",
-        invoiceSent: Boolean(c.invoice_sent),
-        reminderSent: Boolean(c.reminder_sent),
-        status: (c.status || "unpaid") as "unpaid" | "paid",
-        paymentMethod: (c.payment_method as PaymentMethod) || undefined,
-        paidDate: c.paid_date || undefined,
-      }))
+      (clientsRes.data || []).map((c) => {
+        const { cleanName, cleanAddress } = splitNameAndAddress(c.name, c.address);
+        return {
+          id: c.id,
+          workspaceId: c.workspace_id,
+          billingMonth: c.billing_month,
+          name: cleanName,
+          address: cleanAddress,
+          phone: c.phone || "",
+          email: c.email || "",
+          preferredContact: (c.preferred_contact || "WhatsApp") as ContactChannel,
+          baseMonthlyRate: Number(c.base_monthly_rate) || 0,
+          expectedAmount: Number(c.expected_amount) || 0,
+          amountPaid: Number(c.amount_paid) || 0,
+          creditBalance: Number(c.credit_balance) || 0,
+          paymentNote: c.payment_note || undefined,
+          serviceType: (c.service_type || "Monthly") as "Monthly" | "Ad-Hoc",
+          invoiceSent: Boolean(c.invoice_sent),
+          reminderSent: Boolean(c.reminder_sent),
+          status: (c.status || "unpaid") as "unpaid" | "paid",
+          paymentMethod: (c.payment_method as PaymentMethod) || undefined,
+          paidDate: c.paid_date || undefined,
+        };
+      })
     );
 
     setStaffList(
@@ -976,7 +1028,7 @@ export default function BusinessTrackerApp({
     const byName = new Map<string, Client[]>();
 
     clients.forEach((c) => {
-      const key = c.name.trim().toLowerCase();
+      const key = combineNameAndAddress(c.name, c.address).toLowerCase();
       const list = byName.get(key) || [];
       list.push(c);
       byName.set(key, list);
@@ -1022,12 +1074,21 @@ export default function BusinessTrackerApp({
     return map;
   }, [clients, selectedMonth]);
 
-  // Helper to match client name or address (case-insensitive & space-flexible, e.g. "2Plane" or "2 Plane")
+  // Helper to match client name, saved address, phone, email, or notes (case-insensitive & space-flexible)
   const matchesClientSearch = useCallback((client: Client, query: string) => {
     const trimmed = query.trim().toLowerCase();
     if (!trimmed) return true;
     const compactQuery = trimmed.replace(/\s+/g, "");
-    const haystack = `${client.name} ${client.paymentNote || ""}`.toLowerCase();
+    const haystack = [
+      client.name,
+      client.address,
+      client.phone,
+      formatDisplayPhone(client.phone),
+      client.email,
+      client.paymentNote || "",
+    ]
+      .join(" ")
+      .toLowerCase();
     const compactHaystack = haystack.replace(/\s+/g, "");
     return haystack.includes(trimmed) || compactHaystack.includes(compactQuery);
   }, []);
@@ -1039,7 +1100,8 @@ export default function BusinessTrackerApp({
 
   const clientsInArrearsCount = useMemo(() => {
     return unpaidClients.filter((c) => {
-      const info = clientArrearsMap.get(c.name.trim().toLowerCase());
+      const key = combineNameAndAddress(c.name, c.address).toLowerCase();
+      const info = clientArrearsMap.get(key);
       return (
         info &&
         (info.unpaidPriorMonths.length > 0 || info.skippedMonths.length > 0)
@@ -1051,7 +1113,8 @@ export default function BusinessTrackerApp({
     if (!matchesClientSearch(c, searchQuery)) return false;
     if (onlyUninvoicedFilter && c.invoiceSent) return false;
     if (onlyArrearsFilter) {
-      const info = clientArrearsMap.get(c.name.trim().toLowerCase());
+      const key = combineNameAndAddress(c.name, c.address).toLowerCase();
+      const info = clientArrearsMap.get(key);
       const hasHistoryIssue =
         info &&
         (info.unpaidPriorMonths.length > 0 || info.skippedMonths.length > 0);
@@ -1281,7 +1344,7 @@ export default function BusinessTrackerApp({
     const payload = chosen.map((c) => ({
       workspace_id: activeWorkspaceId,
       billing_month: selectedMonth,
-      name: c.name,
+      name: combineNameAndAddress(c.name, c.address),
       phone: c.phone || "27",
       email: c.email,
       preferred_contact: c.phone ? "WhatsApp" : "Email",
@@ -1412,7 +1475,7 @@ export default function BusinessTrackerApp({
     const existingTargetNames = new Set(
       clients
         .filter((c) => c.billingMonth === targetMonth)
-        .map((c) => c.name.trim().toLowerCase())
+        .map((c) => combineNameAndAddress(c.name, c.address).toLowerCase())
     );
 
     const targetPayload: Array<Record<string, unknown>> = [];
@@ -1420,7 +1483,8 @@ export default function BusinessTrackerApp({
 
     if (isBackward) {
       monthClients.forEach((c) => {
-        const key = c.name.trim().toLowerCase();
+        const storedFullName = combineNameAndAddress(c.name, c.address);
+        const key = storedFullName.toLowerCase();
         if (seenClientNames.has(key) || existingTargetNames.has(key)) return;
         seenClientNames.add(key);
 
@@ -1429,7 +1493,7 @@ export default function BusinessTrackerApp({
         targetPayload.push({
           workspace_id: activeWorkspace.id,
           billing_month: targetMonth,
-          name: c.name,
+          name: storedFullName,
           phone: c.phone,
           email: c.email,
           preferred_contact: c.preferredContact,
@@ -1446,7 +1510,8 @@ export default function BusinessTrackerApp({
       });
     } else {
       unpaidClients.forEach((c) => {
-        const key = c.name.trim().toLowerCase();
+        const storedFullName = combineNameAndAddress(c.name, c.address);
+        const key = storedFullName.toLowerCase();
         if (seenClientNames.has(key) || existingTargetNames.has(key)) return;
         seenClientNames.add(key);
 
@@ -1458,7 +1523,7 @@ export default function BusinessTrackerApp({
         targetPayload.push({
           workspace_id: activeWorkspace.id,
           billing_month: targetMonth,
-          name: c.name,
+          name: storedFullName,
           phone: c.phone,
           email: c.email,
           preferred_contact: c.preferredContact,
@@ -1480,7 +1545,8 @@ export default function BusinessTrackerApp({
 
       paidClients.forEach((c) => {
         if (c.serviceType !== "Monthly") return;
-        const key = c.name.trim().toLowerCase();
+        const storedFullName = combineNameAndAddress(c.name, c.address);
+        const key = storedFullName.toLowerCase();
         if (seenClientNames.has(key) || existingTargetNames.has(key)) return;
         seenClientNames.add(key);
 
@@ -1490,7 +1556,7 @@ export default function BusinessTrackerApp({
         targetPayload.push({
           workspace_id: activeWorkspace.id,
           billing_month: targetMonth,
-          name: c.name,
+          name: storedFullName,
           phone: c.phone,
           email: c.email,
           preferred_contact: c.preferredContact,
@@ -1555,26 +1621,73 @@ export default function BusinessTrackerApp({
     setSaving(false);
   };
 
-  // Inline price edit
-  const saveClientPrice = async (clientId: string) => {
-    const parsed = parseFloat(tempPriceValue);
-    if (!isNaN(parsed) && parsed >= 0) {
-      const { error } = await supabase
-        .from("clients")
-        .update({ expected_amount: parsed, base_monthly_rate: parsed })
-        .eq("id", clientId);
+  // Open Full Edit Client Modal (Name, Address, Phone, Email, Rate, Service Type)
+  const openEditClientModal = (client: Client) => {
+    setEditingClient(client);
+    setEditClientForm({
+      name: client.name,
+      address: client.address,
+      phone: client.phone === "27" ? "" : client.phone,
+      email: client.email,
+      preferredContact: client.preferredContact,
+      expectedAmount: String(client.expectedAmount),
+      serviceType: client.serviceType,
+    });
+  };
 
-      if (!error) {
-        setClients((prev) =>
-          prev.map((c) =>
-            c.id === clientId
-              ? { ...c, expectedAmount: parsed, baseMonthlyRate: parsed }
-              : c
-          )
-        );
-      }
+  const handleSaveEditedClient = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingClient || !editClientForm.name.trim()) return;
+    setSaving(true);
+    setDbError(null);
+
+    const cleanName = editClientForm.name.trim();
+    const cleanAddress = editClientForm.address.trim();
+    const storedName = combineNameAndAddress(cleanName, cleanAddress);
+    const normalizedPhone = normalizeSAPhone(editClientForm.phone) || "27";
+    const cleanEmail = editClientForm.email.trim();
+    const parsedAmount =
+      parseFloat(editClientForm.expectedAmount) >= 0
+        ? parseFloat(editClientForm.expectedAmount)
+        : editingClient.expectedAmount;
+
+    const { error } = await supabase
+      .from("clients")
+      .update({
+        name: storedName,
+        phone: normalizedPhone,
+        email: cleanEmail,
+        preferred_contact: editClientForm.preferredContact,
+        expected_amount: parsedAmount,
+        base_monthly_rate: parsedAmount,
+        service_type: editClientForm.serviceType,
+      })
+      .eq("id", editingClient.id);
+
+    setSaving(false);
+    if (error) {
+      setDbError(error.message);
+      return;
     }
-    setEditingPriceId(null);
+
+    setClients((prev) =>
+      prev.map((c) =>
+        c.id === editingClient.id
+          ? {
+              ...c,
+              name: cleanName,
+              address: cleanAddress,
+              phone: normalizedPhone,
+              email: cleanEmail,
+              preferredContact: editClientForm.preferredContact,
+              expectedAmount: parsedAmount,
+              baseMonthlyRate: parsedAmount,
+              serviceType: editClientForm.serviceType,
+            }
+          : c
+      )
+    );
+    setEditingClient(null);
   };
 
   // Payment Modal
@@ -1608,7 +1721,7 @@ export default function BusinessTrackerApp({
       await supabase.from("clients").insert({
         workspace_id: activeWorkspaceId,
         billing_month: payingClient.billingMonth,
-        name: payingClient.name,
+        name: combineNameAndAddress(payingClient.name, payingClient.address),
         phone: payingClient.phone,
         email: payingClient.email,
         preferred_contact: payingClient.preferredContact,
@@ -1673,20 +1786,22 @@ export default function BusinessTrackerApp({
   const openWhatsApp = async (client: Client, type: "reminder" | "receipt") => {
     const cleanPhone = client.phone.replace(/\D/g, "");
     const wsName = activeWorkspace?.name || "Our Team";
-    const arrears = clientArrearsMap.get(client.name.trim().toLowerCase());
+    const key = combineNameAndAddress(client.name, client.address).toLowerCase();
+    const arrears = clientArrearsMap.get(key);
     const arrearsNote =
       arrears && arrears.unpaidPriorMonths.length > 0
         ? ` (including ${arrears.unpaidPriorMonths.length} prior unpaid month${
             arrears.unpaidPriorMonths.length > 1 ? "s" : ""
           })`
         : "";
+    const addressLabel = client.address ? ` (${client.address})` : "";
 
     const message =
       type === "reminder"
-        ? `Hi ${client.name}, friendly reminder from ${wsName} regarding your balance of R${client.expectedAmount} for ${formatMonthLabel(
+        ? `Hi ${client.name}${addressLabel}, friendly reminder from ${wsName} regarding your balance of R${client.expectedAmount} for ${formatMonthLabel(
             selectedMonth
           )}${arrearsNote}. Please send proof of payment once settled. Thank you!`
-        : `Hi ${client.name}, thank you! We confirm receipt of your R${client.amountPaid} payment via ${client.paymentMethod} on ${formatDisplayDate(
+        : `Hi ${client.name}${addressLabel}, thank you! We confirm receipt of your R${client.amountPaid} payment via ${client.paymentMethod} on ${formatDisplayDate(
             client.paidDate
           )} for ${wsName}.`;
 
@@ -1708,13 +1823,15 @@ export default function BusinessTrackerApp({
 
   const openEmail = async (client: Client, type: "reminder" | "receipt") => {
     const wsName = activeWorkspace?.name || "Our Team";
-    const arrears = clientArrearsMap.get(client.name.trim().toLowerCase());
+    const key = combineNameAndAddress(client.name, client.address).toLowerCase();
+    const arrears = clientArrearsMap.get(key);
     const arrearsNote =
       arrears && arrears.unpaidPriorMonths.length > 0
         ? ` (including ${arrears.unpaidPriorMonths.length} prior unpaid month${
             arrears.unpaidPriorMonths.length > 1 ? "s" : ""
           })`
         : "";
+    const addressLabel = client.address ? ` (${client.address})` : "";
 
     const subject =
       type === "reminder"
@@ -1722,10 +1839,10 @@ export default function BusinessTrackerApp({
         : `Payment Receipt - ${wsName}`;
     const body =
       type === "reminder"
-        ? `Hi ${client.name},\n\nThis is a friendly reminder regarding your outstanding amount of R${client.expectedAmount} for ${formatMonthLabel(
+        ? `Hi ${client.name}${addressLabel},\n\nThis is a friendly reminder regarding your outstanding amount of R${client.expectedAmount} for ${formatMonthLabel(
             selectedMonth
           )}${arrearsNote} with ${wsName}.\n\nKind regards,\n${wsName}`
-        : `Hi ${client.name},\n\nThank you for your payment of R${client.amountPaid} received via ${client.paymentMethod} on ${formatDisplayDate(
+        : `Hi ${client.name}${addressLabel},\n\nThank you for your payment of R${client.amountPaid} received via ${client.paymentMethod} on ${formatDisplayDate(
             client.paidDate
           )}.\n\nKind regards,\n${wsName}`;
 
@@ -1848,7 +1965,7 @@ export default function BusinessTrackerApp({
     const { error } = await supabase.from("clients").insert({
       workspace_id: activeWorkspaceId,
       billing_month: selectedMonth,
-      name: newClientForm.name.trim(),
+      name: combineNameAndAddress(newClientForm.name, newClientForm.address),
       phone: normalizeSAPhone(newClientForm.phone) || "27",
       email: newClientForm.email.trim(),
       preferred_contact: newClientForm.preferredContact,
@@ -1871,6 +1988,7 @@ export default function BusinessTrackerApp({
     await fetchWorkspaceRecords(activeWorkspaceId);
     setNewClientForm({
       name: "",
+      address: "",
       phone: "",
       email: "",
       preferredContact: "WhatsApp",
@@ -2435,7 +2553,11 @@ export default function BusinessTrackerApp({
                   }`}
                 >
                   <Clock className="w-3.5 h-3.5" />
-                  Unpaid ({searchQuery.trim() ? `${displayedUnpaidClients.length}/${unpaidClients.length}` : unpaidClients.length})
+                  Unpaid (
+                  {searchQuery.trim()
+                    ? `${displayedUnpaidClients.length}/${unpaidClients.length}`
+                    : unpaidClients.length}
+                  )
                 </button>
                 <button
                   onClick={() => setActiveTab("paid")}
@@ -2446,7 +2568,11 @@ export default function BusinessTrackerApp({
                   }`}
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  Paid ({searchQuery.trim() ? `${displayedPaidClients.length}/${paidClients.length}` : paidClients.length})
+                  Paid (
+                  {searchQuery.trim()
+                    ? `${displayedPaidClients.length}/${paidClients.length}`
+                    : paidClients.length}
+                  )
                 </button>
                 <button
                   onClick={() => setActiveTab("expenses")}
@@ -2643,12 +2769,15 @@ export default function BusinessTrackerApp({
                   </div>
                 ) : (
                   displayedUnpaidClients.map((client) => {
-                    const arrearsInfo = clientArrearsMap.get(
-                      client.name.trim().toLowerCase()
-                    );
+                    const key = combineNameAndAddress(
+                      client.name,
+                      client.address
+                    ).toLowerCase();
+                    const arrearsInfo = clientArrearsMap.get(key);
                     const unpaidCount = arrearsInfo?.unpaidPriorMonths.length || 0;
                     const skippedCount = arrearsInfo?.skippedMonths.length || 0;
                     const isHighlighted = highlightedClientId === client.id;
+                    const displayPhone = formatDisplayPhone(client.phone);
 
                     return (
                       <div
@@ -2667,6 +2796,14 @@ export default function BusinessTrackerApp({
                             <h3 className="font-semibold text-base text-[#1D1D1F]">
                               {client.name}
                             </h3>
+
+                            {client.address && (
+                              <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-[#0071E3]/[0.08] text-[#0071E3] flex items-center gap-1">
+                                <MapPin className="w-3 h-3 shrink-0" />
+                                {client.address}
+                              </span>
+                            )}
+
                             <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#F5F5F7] text-[#6E6E73]">
                               {client.serviceType}
                             </span>
@@ -2710,50 +2847,35 @@ export default function BusinessTrackerApp({
                             )}
                           </div>
 
-                          <div className="flex items-center gap-2 mt-1">
-                            {editingPriceId === client.id ? (
-                              <div className="flex items-center gap-1.5">
-                                <span className="text-sm font-semibold">R</span>
-                                <input
-                                  type="number"
-                                  value={tempPriceValue}
-                                  onChange={(e) => setTempPriceValue(e.target.value)}
-                                  className="w-24 border border-[#0071E3] rounded-xl px-2.5 py-1 text-sm font-semibold focus:outline-none"
-                                  autoFocus
-                                />
-                                <button
-                                  onClick={() => saveClientPrice(client.id)}
-                                  className="text-xs bg-[#0071E3] text-white px-3 py-1 rounded-full font-medium"
-                                >
-                                  Save
-                                </button>
-                                <button
-                                  onClick={() => setEditingPriceId(null)}
-                                  className="text-xs text-[#6E6E73] px-1.5"
-                                >
-                                  Cancel
-                                </button>
-                              </div>
-                            ) : (
-                              <>
-                                <p className="text-sm font-semibold text-[#1D1D1F] tabular-nums">
-                                  R{client.expectedAmount.toLocaleString()}{" "}
-                                  <span className="font-normal text-[#86868B] text-xs">
-                                    due
-                                  </span>
-                                </p>
-                                <button
-                                  onClick={() => {
-                                    setEditingPriceId(client.id);
-                                    setTempPriceValue(String(client.expectedAmount));
-                                  }}
-                                  className="text-[11px] font-medium text-[#6E6E73] hover:text-[#1D1D1F] flex items-center gap-1 bg-[#F5F5F7] px-2.5 py-0.5 rounded-full transition"
-                                >
-                                  <Pencil className="w-3 h-3" />
-                                  Edit
-                                </button>
-                              </>
+                          {/* Contact & Rate Summary Line */}
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5">
+                            <p className="text-sm font-semibold text-[#1D1D1F] tabular-nums">
+                              R{client.expectedAmount.toLocaleString()}{" "}
+                              <span className="font-normal text-[#86868B] text-xs">
+                                due
+                              </span>
+                            </p>
+
+                            {displayPhone && (
+                              <span className="text-xs text-[#6E6E73]">
+                                · {displayPhone}
+                              </span>
                             )}
+
+                            {client.email && (
+                              <span className="text-xs text-[#6E6E73]">
+                                · {client.email}
+                              </span>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => openEditClientModal(client)}
+                              className="text-[11px] font-medium text-[#6E6E73] hover:text-[#1D1D1F] flex items-center gap-1 bg-[#F5F5F7] hover:bg-[#E8E8ED] px-2.5 py-0.5 rounded-full transition"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              Edit Details
+                            </button>
                           </div>
 
                           {client.paymentNote && (
@@ -2858,6 +2980,7 @@ export default function BusinessTrackerApp({
                 ) : (
                   displayedPaidClients.map((client) => {
                     const isHighlighted = highlightedClientId === client.id;
+                    const displayPhone = formatDisplayPhone(client.phone);
 
                     return (
                       <div
@@ -2876,6 +2999,12 @@ export default function BusinessTrackerApp({
                             <h3 className="font-semibold text-base text-[#1D1D1F]">
                               {client.name}
                             </h3>
+                            {client.address && (
+                              <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-[#0071E3]/[0.08] text-[#0071E3] flex items-center gap-1">
+                                <MapPin className="w-3 h-3 shrink-0" />
+                                {client.address}
+                              </span>
+                            )}
                             {client.paymentMethod && (
                               <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#34C759]/15 text-[#248A3D] font-semibold">
                                 {client.paymentMethod}
@@ -2887,16 +3016,41 @@ export default function BusinessTrackerApp({
                               </span>
                             ) : null}
                           </div>
-                          <p className="text-sm text-[#6E6E73] mt-1 tabular-nums">
-                            <span className="font-semibold text-[#1D1D1F]">
-                              R{client.amountPaid.toLocaleString()}
-                            </span>{" "}
-                            (Expected R{client.expectedAmount.toLocaleString()}) · Paid
-                            on{" "}
-                            <span className="font-medium text-[#1D1D1F]">
-                              {formatDisplayDate(client.paidDate)}
-                            </span>
-                          </p>
+
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-1">
+                            <p className="text-sm text-[#6E6E73] tabular-nums">
+                              <span className="font-semibold text-[#1D1D1F]">
+                                R{client.amountPaid.toLocaleString()}
+                              </span>{" "}
+                              (Expected R{client.expectedAmount.toLocaleString()}) · Paid
+                              on{" "}
+                              <span className="font-medium text-[#1D1D1F]">
+                                {formatDisplayDate(client.paidDate)}
+                              </span>
+                            </p>
+
+                            {displayPhone && (
+                              <span className="text-xs text-[#6E6E73]">
+                                · {displayPhone}
+                              </span>
+                            )}
+
+                            {client.email && (
+                              <span className="text-xs text-[#6E6E73]">
+                                · {client.email}
+                              </span>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => openEditClientModal(client)}
+                              className="text-[11px] font-medium text-[#6E6E73] hover:text-[#1D1D1F] flex items-center gap-1 bg-[#F5F5F7] hover:bg-[#E8E8ED] px-2.5 py-0.5 rounded-full transition"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              Edit Details
+                            </button>
+                          </div>
+
                           {client.paymentNote && (
                             <p className="text-xs text-[#86868B] mt-0.5">
                               {client.paymentNote}
@@ -2904,7 +3058,7 @@ export default function BusinessTrackerApp({
                           )}
                         </div>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           {client.phone && client.phone !== "27" && (
                             <button
                               onClick={() => openWhatsApp(client, "receipt")}
@@ -3248,6 +3402,143 @@ export default function BusinessTrackerApp({
         </aside>
       )}
 
+      {/* MODAL: EDIT CLIENT DETAILS (NAME, ADDRESS, PHONE, EMAIL, RATE, TYPE) */}
+      {editingClient && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
+          <form
+            onSubmit={handleSaveEditedClient}
+            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-3.5 border border-black/[0.08] shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-semibold text-lg text-[#1D1D1F]">
+                Edit Client Details
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingClient(null)}
+                className="p-1 rounded-full hover:bg-[#F5F5F7]"
+              >
+                <X className="w-5 h-5 text-[#6E6E73]" />
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Client Full Name
+              </label>
+              <input
+                required
+                placeholder="e.g. Craig Holwill"
+                value={editClientForm.name}
+                onChange={(e) =>
+                  setEditClientForm({ ...editClientForm, name: e.target.value })
+                }
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm focus:bg-white focus:border-[#0071E3] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Property / Street Address
+              </label>
+              <input
+                placeholder="e.g. 2 Plane St / 9 Karee"
+                value={editClientForm.address}
+                onChange={(e) =>
+                  setEditClientForm({ ...editClientForm, address: e.target.value })
+                }
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm focus:bg-white focus:border-[#0071E3] focus:outline-none"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                  WhatsApp / Phone
+                </label>
+                <input
+                  placeholder="082 123 4567"
+                  value={editClientForm.phone}
+                  onChange={(e) =>
+                    setEditClientForm({ ...editClientForm, phone: e.target.value })
+                  }
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm focus:bg-white focus:border-[#0071E3] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                  Email Address
+                </label>
+                <input
+                  type="email"
+                  placeholder="client@email.co.za"
+                  value={editClientForm.email}
+                  onChange={(e) =>
+                    setEditClientForm({ ...editClientForm, email: e.target.value })
+                  }
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm focus:bg-white focus:border-[#0071E3] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                  Rate / Amount (R)
+                </label>
+                <input
+                  required
+                  type="number"
+                  value={editClientForm.expectedAmount}
+                  onChange={(e) =>
+                    setEditClientForm({
+                      ...editClientForm,
+                      expectedAmount: e.target.value,
+                    })
+                  }
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm font-semibold focus:bg-white focus:border-[#0071E3] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                  Service Frequency
+                </label>
+                <select
+                  value={editClientForm.serviceType}
+                  onChange={(e) =>
+                    setEditClientForm({
+                      ...editClientForm,
+                      serviceType: e.target.value as "Monthly" | "Ad-Hoc",
+                    })
+                  }
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+                >
+                  <option value="Monthly">Monthly Contract</option>
+                  <option value="Ad-Hoc">Ad-Hoc / Once-Off</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingClient(null)}
+                className="flex-1 py-2.5 rounded-full bg-[#F5F5F7] text-xs font-semibold text-[#1D1D1F]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="flex-1 py-2.5 rounded-full bg-[#0071E3] disabled:opacity-50 text-white text-xs font-semibold hover:opacity-90 transition"
+              >
+                {saving ? "Saving..." : "Save Changes"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* MODAL: MANAGE COMPANY (RENAME, ARCHIVE / RESTORE, PERMANENT DELETE) */}
       {showManageCompanyModal && activeWorkspace && (
         <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
@@ -3425,10 +3716,18 @@ export default function BusinessTrackerApp({
               <form onSubmit={handleAddClient} className="space-y-3.5">
                 <input
                   required
-                  placeholder="Client Full Name & Address (e.g. Craig - 2 Plane)"
+                  placeholder="Client Full Name (e.g. Craig Holwill)"
                   value={newClientForm.name}
                   onChange={(e) =>
                     setNewClientForm({ ...newClientForm, name: e.target.value })
+                  }
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+                />
+                <input
+                  placeholder="Property / Street Address (e.g. 2 Plane St)"
+                  value={newClientForm.address}
+                  onChange={(e) =>
+                    setNewClientForm({ ...newClientForm, address: e.target.value })
                   }
                   className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
                 />
@@ -3558,7 +3857,12 @@ export default function BusinessTrackerApp({
                             )}
                             <div className="truncate">
                               <p className="text-xs font-semibold text-[#1D1D1F] truncate">
-                                {item.name}
+                                {item.name}{" "}
+                                {item.address && (
+                                  <span className="font-normal text-[#0071E3]">
+                                    ({item.address})
+                                  </span>
+                                )}
                               </p>
                               <p className="text-[11px] text-[#6E6E73] truncate">
                                 {item.phone ? `+${item.phone}` : "No phone"} ·{" "}
@@ -4019,7 +4323,10 @@ export default function BusinessTrackerApp({
             </div>
 
             <div className="bg-[#F5F5F7] p-3.5 rounded-2xl text-sm">
-              <p className="font-semibold text-[#1D1D1F]">{payingClient.name}</p>
+              <p className="font-semibold text-[#1D1D1F]">
+                {payingClient.name}
+                {payingClient.address ? ` (${payingClient.address})` : ""}
+              </p>
               <p className="text-xs text-[#6E6E73] mt-0.5">
                 Expected Balance: R{payingClient.expectedAmount.toLocaleString()}
               </p>
