@@ -40,6 +40,8 @@ import {
   Archive,
   RotateCcw,
   MoreHorizontal,
+  Search,
+  ArrowDown,
 } from "lucide-react";
 
 type PaymentMethod = "EFT" | "eWallet" | "Cash";
@@ -434,6 +436,11 @@ export default function BusinessTrackerApp({
   const [onlyUninvoicedFilter, setOnlyUninvoicedFilter] = useState(false);
   const [onlyArrearsFilter, setOnlyArrearsFilter] = useState(false);
 
+  // Search by Client Name or Address + Jump-to-First highlight
+  const [searchQuery, setSearchQuery] = useState("");
+  const [highlightedClientId, setHighlightedClientId] = useState<string | null>(null);
+  const clientCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
   const [clients, setClients] = useState<Client[]>([]);
   const [staffList, setStaffList] = useState<StaffMember[]>([]);
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
@@ -709,6 +716,7 @@ export default function BusinessTrackerApp({
     }
     setOnlyUninvoicedFilter(false);
     setOnlyArrearsFilter(false);
+    setSearchQuery("");
     setReminderWidgetMinimized(false);
   };
 
@@ -977,7 +985,6 @@ export default function BusinessTrackerApp({
     byName.forEach((records, key) => {
       const priorRecords = records.filter((r) => r.billingMonth < selectedMonth);
 
-      // 1. Distinct prior months that still have an unpaid balance
       const unpaidMonthSet = new Set<string>();
       let unpaidPriorAmount = 0;
 
@@ -990,7 +997,6 @@ export default function BusinessTrackerApp({
 
       const unpaidPriorMonths = Array.from(unpaidMonthSet).sort();
 
-      // 2. Skipped months for Monthly contract clients (gaps between earliest record & selectedMonth)
       const skippedMonths: string[] = [];
       const isMonthly = records.some((r) => r.serviceType === "Monthly");
 
@@ -1016,9 +1022,20 @@ export default function BusinessTrackerApp({
     return map;
   }, [clients, selectedMonth]);
 
+  // Helper to match client name or address (case-insensitive & space-flexible, e.g. "2Plane" or "2 Plane")
+  const matchesClientSearch = useCallback((client: Client, query: string) => {
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) return true;
+    const compactQuery = trimmed.replace(/\s+/g, "");
+    const haystack = `${client.name} ${client.paymentNote || ""}`.toLowerCase();
+    const compactHaystack = haystack.replace(/\s+/g, "");
+    return haystack.includes(trimmed) || compactHaystack.includes(compactQuery);
+  }, []);
+
   // Filtered by Selected Month
   const monthClients = clients.filter((c) => c.billingMonth === selectedMonth);
   const unpaidClients = monthClients.filter((c) => c.status === "unpaid");
+  const paidClients = monthClients.filter((c) => c.status === "paid");
 
   const clientsInArrearsCount = useMemo(() => {
     return unpaidClients.filter((c) => {
@@ -1031,6 +1048,7 @@ export default function BusinessTrackerApp({
   }, [unpaidClients, clientArrearsMap]);
 
   const displayedUnpaidClients = unpaidClients.filter((c) => {
+    if (!matchesClientSearch(c, searchQuery)) return false;
     if (onlyUninvoicedFilter && c.invoiceSent) return false;
     if (onlyArrearsFilter) {
       const info = clientArrearsMap.get(c.name.trim().toLowerCase());
@@ -1042,8 +1060,60 @@ export default function BusinessTrackerApp({
     return true;
   });
 
-  const paidClients = monthClients.filter((c) => c.status === "paid");
+  const displayedPaidClients = paidClients.filter((c) =>
+    matchesClientSearch(c, searchQuery)
+  );
+
   const monthExpenses = expenses.filter((e) => e.billingMonth === selectedMonth);
+
+  // Scroll smoothly to the first matching client found (checking active tab first, then the other tab)
+  const handleJumpToFirstMatch = useCallback(() => {
+    if (!searchQuery.trim()) return;
+
+    const firstUnpaid = displayedUnpaidClients[0];
+    const firstPaid = displayedPaidClients[0];
+
+    let targetClient: Client | undefined;
+    let targetTab: "unpaid" | "paid" = activeTab === "paid" ? "paid" : "unpaid";
+
+    if (activeTab === "paid") {
+      if (firstPaid) {
+        targetClient = firstPaid;
+        targetTab = "paid";
+      } else if (firstUnpaid) {
+        targetClient = firstUnpaid;
+        targetTab = "unpaid";
+      }
+    } else {
+      if (firstUnpaid) {
+        targetClient = firstUnpaid;
+        targetTab = "unpaid";
+      } else if (firstPaid) {
+        targetClient = firstPaid;
+        targetTab = "paid";
+      }
+    }
+
+    if (!targetClient) return;
+
+    if (activeTab !== targetTab) {
+      setActiveTab(targetTab);
+    }
+
+    setHighlightedClientId(targetClient.id);
+    setTimeout(() => {
+      const el = clientCardRefs.current[targetClient!.id];
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }, 60);
+
+    setTimeout(() => {
+      setHighlightedClientId((prev) =>
+        prev === targetClient!.id ? null : prev
+      );
+    }, 2400);
+  }, [searchQuery, activeTab, displayedUnpaidClients, displayedPaidClients]);
 
   // Active Reminders inside leadDays window
   const activePopUpReminders = reminders.filter((r) => {
@@ -2365,7 +2435,7 @@ export default function BusinessTrackerApp({
                   }`}
                 >
                   <Clock className="w-3.5 h-3.5" />
-                  Unpaid ({unpaidClients.length})
+                  Unpaid ({searchQuery.trim() ? `${displayedUnpaidClients.length}/${unpaidClients.length}` : unpaidClients.length})
                 </button>
                 <button
                   onClick={() => setActiveTab("paid")}
@@ -2376,7 +2446,7 @@ export default function BusinessTrackerApp({
                   }`}
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  Paid ({paidClients.length})
+                  Paid ({searchQuery.trim() ? `${displayedPaidClients.length}/${paidClients.length}` : paidClients.length})
                 </button>
                 <button
                   onClick={() => setActiveTab("expenses")}
@@ -2491,16 +2561,85 @@ export default function BusinessTrackerApp({
               )}
             </div>
 
+            {/* SEARCH BAR BY CLIENT NAME OR ADDRESS (WITH JUMP TO FIRST MATCH) */}
+            {activeTab !== "expenses" && (
+              <div className="bg-white rounded-2xl p-2 border border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] flex items-center gap-2">
+                <Search className="w-4 h-4 text-[#86868B] ml-2.5 shrink-0" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleJumpToFirstMatch();
+                    }
+                  }}
+                  placeholder="Search by client name or property address (e.g. Craig, 2 Plane, 9 Karee)..."
+                  className="flex-1 bg-transparent text-xs sm:text-sm text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none py-1.5"
+                />
+
+                {searchQuery.trim() && (
+                  <>
+                    <span className="hidden sm:inline text-[11px] font-medium text-[#6E6E73] px-2">
+                      {displayedUnpaidClients.length + displayedPaidClients.length} match
+                      {displayedUnpaidClients.length + displayedPaidClients.length === 1
+                        ? ""
+                        : "es"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleJumpToFirstMatch}
+                      disabled={
+                        displayedUnpaidClients.length + displayedPaidClients.length === 0
+                      }
+                      className="px-3 py-1.5 rounded-full bg-[#0071E3] disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1 hover:opacity-90 transition shrink-0"
+                    >
+                      <ArrowDown className="w-3 h-3" />
+                      Jump to First
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery("");
+                        setHighlightedClientId(null);
+                      }}
+                      title="Clear search"
+                      className="p-1.5 rounded-full hover:bg-[#F5F5F7] text-[#6E6E73] shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+
             {/* TAB 1: UNPAID CLIENTS */}
             {activeTab === "unpaid" && (
               <div className="space-y-3">
                 {displayedUnpaidClients.length === 0 ? (
-                  <div className="bg-white rounded-3xl p-10 text-center border border-black/[0.06] text-sm text-[#86868B]">
-                    {onlyArrearsFilter
-                      ? "No clients with prior arrears or skipped months."
-                      : onlyUninvoicedFilter
-                      ? "All unpaid clients have already received their invoices."
-                      : `No unpaid clients for ${formatMonthLabel(selectedMonth)}.`}
+                  <div className="bg-white rounded-3xl p-10 text-center border border-black/[0.06] text-sm text-[#86868B] space-y-2">
+                    <p>
+                      {searchQuery.trim()
+                        ? `No unpaid clients matching "${searchQuery}" in ${formatMonthLabel(
+                            selectedMonth
+                          )}.`
+                        : onlyArrearsFilter
+                        ? "No clients with prior arrears or skipped months."
+                        : onlyUninvoicedFilter
+                        ? "All unpaid clients have already received their invoices."
+                        : `No unpaid clients for ${formatMonthLabel(selectedMonth)}.`}
+                    </p>
+                    {searchQuery.trim() && displayedPaidClients.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleJumpToFirstMatch()}
+                        className="text-xs font-semibold text-[#0071E3] hover:underline"
+                      >
+                        Found {displayedPaidClients.length} match(es) in Paid — View
+                        in Paid →
+                      </button>
+                    )}
                   </div>
                 ) : (
                   displayedUnpaidClients.map((client) => {
@@ -2509,11 +2648,19 @@ export default function BusinessTrackerApp({
                     );
                     const unpaidCount = arrearsInfo?.unpaidPriorMonths.length || 0;
                     const skippedCount = arrearsInfo?.skippedMonths.length || 0;
+                    const isHighlighted = highlightedClientId === client.id;
 
                     return (
                       <div
                         key={client.id}
-                        className="bg-white rounded-3xl p-5 border border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] hover:border-black/[0.12] transition flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                        ref={(el) => {
+                          clientCardRefs.current[client.id] = el;
+                        }}
+                        className={`bg-white rounded-3xl p-5 border transition-all duration-300 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                          isHighlighted
+                            ? "border-[#0071E3] ring-4 ring-[#0071E3]/15 shadow-[0_8px_24px_rgba(0,113,227,0.12)]"
+                            : "border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] hover:border-black/[0.12]"
+                        }`}
                       >
                         <div>
                           <div className="flex flex-wrap items-center gap-2">
@@ -2686,71 +2833,100 @@ export default function BusinessTrackerApp({
             {/* TAB 2: PAID CLIENTS */}
             {activeTab === "paid" && (
               <div className="space-y-3">
-                {paidClients.length === 0 ? (
-                  <div className="bg-white rounded-3xl p-10 text-center border border-black/[0.06] text-sm text-[#86868B]">
-                    No payments recorded yet for {formatMonthLabel(selectedMonth)}.
+                {displayedPaidClients.length === 0 ? (
+                  <div className="bg-white rounded-3xl p-10 text-center border border-black/[0.06] text-sm text-[#86868B] space-y-2">
+                    <p>
+                      {searchQuery.trim()
+                        ? `No paid clients matching "${searchQuery}" in ${formatMonthLabel(
+                            selectedMonth
+                          )}.`
+                        : `No payments recorded yet for ${formatMonthLabel(
+                            selectedMonth
+                          )}.`}
+                    </p>
+                    {searchQuery.trim() && displayedUnpaidClients.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleJumpToFirstMatch()}
+                        className="text-xs font-semibold text-[#0071E3] hover:underline"
+                      >
+                        Found {displayedUnpaidClients.length} match(es) in Unpaid — View
+                        in Unpaid →
+                      </button>
+                    )}
                   </div>
                 ) : (
-                  paidClients.map((client) => (
-                    <div
-                      key={client.id}
-                      className="bg-white rounded-3xl p-5 border border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                    >
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="font-semibold text-base text-[#1D1D1F]">
-                            {client.name}
-                          </h3>
-                          {client.paymentMethod && (
-                            <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#34C759]/15 text-[#248A3D] font-semibold">
-                              {client.paymentMethod}
-                            </span>
-                          )}
-                          {client.creditBalance > 0 ? (
-                            <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#FF9500]/15 text-[#B25000] font-semibold">
-                              +R{client.creditBalance} Credit
-                            </span>
-                          ) : null}
-                        </div>
-                        <p className="text-sm text-[#6E6E73] mt-1 tabular-nums">
-                          <span className="font-semibold text-[#1D1D1F]">
-                            R{client.amountPaid.toLocaleString()}
-                          </span>{" "}
-                          (Expected R{client.expectedAmount.toLocaleString()}) · Paid
-                          on{" "}
-                          <span className="font-medium text-[#1D1D1F]">
-                            {formatDisplayDate(client.paidDate)}
-                          </span>
-                        </p>
-                        {client.paymentNote && (
-                          <p className="text-xs text-[#86868B] mt-0.5">
-                            {client.paymentNote}
-                          </p>
-                        )}
-                      </div>
+                  displayedPaidClients.map((client) => {
+                    const isHighlighted = highlightedClientId === client.id;
 
-                      <div className="flex items-center gap-2">
-                        {client.phone && client.phone !== "27" && (
-                          <button
-                            onClick={() => openWhatsApp(client, "receipt")}
-                            className="px-3.5 py-2 rounded-full bg-[#34C759]/12 text-[#248A3D] text-xs font-semibold flex items-center gap-1.5"
-                          >
-                            <MessageCircle className="w-3.5 h-3.5" />
-                            WhatsApp Receipt
-                          </button>
-                        )}
-                        {client.email && (
-                          <button
-                            onClick={() => openEmail(client, "receipt")}
-                            className="px-3.5 py-2 rounded-full bg-[#F5F5F7] text-[#1D1D1F] text-xs font-semibold flex items-center gap-1.5"
-                          >
-                            <Mail className="w-3.5 h-3.5" />
-                            Email Receipt
-                          </button>
-                        )}
+                    return (
+                      <div
+                        key={client.id}
+                        ref={(el) => {
+                          clientCardRefs.current[client.id] = el;
+                        }}
+                        className={`bg-white rounded-3xl p-5 border transition-all duration-300 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                          isHighlighted
+                            ? "border-[#0071E3] ring-4 ring-[#0071E3]/15 shadow-[0_8px_24px_rgba(0,113,227,0.12)]"
+                            : "border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)]"
+                        }`}
+                      >
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="font-semibold text-base text-[#1D1D1F]">
+                              {client.name}
+                            </h3>
+                            {client.paymentMethod && (
+                              <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#34C759]/15 text-[#248A3D] font-semibold">
+                                {client.paymentMethod}
+                              </span>
+                            )}
+                            {client.creditBalance > 0 ? (
+                              <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#FF9500]/15 text-[#B25000] font-semibold">
+                                +R{client.creditBalance} Credit
+                              </span>
+                            ) : null}
+                          </div>
+                          <p className="text-sm text-[#6E6E73] mt-1 tabular-nums">
+                            <span className="font-semibold text-[#1D1D1F]">
+                              R{client.amountPaid.toLocaleString()}
+                            </span>{" "}
+                            (Expected R{client.expectedAmount.toLocaleString()}) · Paid
+                            on{" "}
+                            <span className="font-medium text-[#1D1D1F]">
+                              {formatDisplayDate(client.paidDate)}
+                            </span>
+                          </p>
+                          {client.paymentNote && (
+                            <p className="text-xs text-[#86868B] mt-0.5">
+                              {client.paymentNote}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          {client.phone && client.phone !== "27" && (
+                            <button
+                              onClick={() => openWhatsApp(client, "receipt")}
+                              className="px-3.5 py-2 rounded-full bg-[#34C759]/12 text-[#248A3D] text-xs font-semibold flex items-center gap-1.5"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" />
+                              WhatsApp Receipt
+                            </button>
+                          )}
+                          {client.email && (
+                            <button
+                              onClick={() => openEmail(client, "receipt")}
+                              className="px-3.5 py-2 rounded-full bg-[#F5F5F7] text-[#1D1D1F] text-xs font-semibold flex items-center gap-1.5"
+                            >
+                              <Mail className="w-3.5 h-3.5" />
+                              Email Receipt
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             )}
@@ -3249,7 +3425,7 @@ export default function BusinessTrackerApp({
               <form onSubmit={handleAddClient} className="space-y-3.5">
                 <input
                   required
-                  placeholder="Client Full Name"
+                  placeholder="Client Full Name & Address (e.g. Craig - 2 Plane)"
                   value={newClientForm.name}
                   onChange={(e) =>
                     setNewClientForm({ ...newClientForm, name: e.target.value })
