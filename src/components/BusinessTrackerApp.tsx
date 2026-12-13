@@ -46,6 +46,12 @@ import {
   Truck,
   XCircle,
   ClipboardCheck,
+  CopyX,
+  Briefcase,
+  UserX,
+  UserCheck,
+  Undo2,
+  Sparkles,
 } from "lucide-react";
 
 type PaymentMethod = "EFT" | "eWallet" | "Cash";
@@ -53,7 +59,9 @@ type ContactChannel = "WhatsApp" | "Email";
 type PaymentAllocation = "Full Balance" | "Partial / Arrears" | "Advance Credit";
 type PayCycle = "Fortnightly" | "Month-End";
 type MainPage = "clients" | "expenses" | "timetable";
+type ClientViewMode = "monthly" | "adhoc" | "inactive";
 type RouteVisitStatus = "Pending" | "Done" | "Not Done";
+type AdHocJobStatus = "Quoted" | "Unpaid" | "Paid";
 
 type ReminderFrequency =
   | "Once-Off"
@@ -65,6 +73,17 @@ type ReminderFrequency =
   | "Yearly"
   | "Custom Days";
 
+interface AdHocJobEntry {
+  id: string;
+  jobDate: string;
+  description: string;
+  quotedAmount: number;
+  amountPaid: number;
+  status: AdHocJobStatus;
+  paymentMethod?: PaymentMethod;
+  paidDate?: string;
+}
+
 interface Workspace {
   id: string;
   ownerId: string;
@@ -73,6 +92,11 @@ interface Workspace {
   availableMonths: string[];
   invoiceRunDay: number;
   isArchived: boolean;
+  waReminderTemplate: string;
+  waReceiptTemplate: string;
+  emailReminderTemplate: string;
+  emailReceiptTemplate: string;
+  waItalic: boolean;
 }
 
 interface Client {
@@ -90,8 +114,11 @@ interface Client {
   creditBalance: number;
   paymentNote?: string;
   serviceType: "Monthly" | "Ad-Hoc";
+  clientStatus: "Active" | "Inactive";
+  adhocJobs: AdHocJobEntry[];
   invoiceSent: boolean;
   reminderSent: boolean;
+  receiptSent: boolean;
   status: "unpaid" | "paid";
   paymentMethod?: PaymentMethod;
   paidDate?: string;
@@ -125,6 +152,7 @@ interface StaffMember {
   name: string;
   role: string;
   payCycle: PayCycle;
+  paymentMethod: PaymentMethod;
   defaultWage: number;
   paidThisCycle: boolean;
 }
@@ -149,6 +177,7 @@ interface Expense {
   billingMonth: string;
   title: string;
   category: string;
+  paymentMethod: PaymentMethod;
   staffId?: string;
   staffName?: string;
   amount: number;
@@ -181,6 +210,20 @@ const DEFAULT_CATEGORIES = [
   "Fuel & Equipment",
   "Other",
 ];
+
+const DEFAULT_WA_REMINDER =
+  "Hi {Name}{Address}, friendly reminder from {Company} regarding your balance of R{Amount} for {Month}{Arrears}. Please send proof of payment once settled. Thank you!";
+
+const DEFAULT_WA_RECEIPT =
+  "Hi {Name}{Address}, thank you! We confirm receipt of your R{Amount} payment via {Method} on {Date} for {Company}.";
+
+const DEFAULT_EMAIL_REMINDER =
+  "Hi {Name}{Address},\n\nThis is a friendly reminder regarding your outstanding amount of R{Amount} for {Month}{Arrears} with {Company}.\n\nKind regards,\n{Company}";
+
+const DEFAULT_EMAIL_RECEIPT =
+  "Hi {Name}{Address},\n\nThank you for your payment of R{Amount} received via {Method} on {Date}.\n\nKind regards,\n{Company}";
+
+const PAYMENT_METHODS: PaymentMethod[] = ["EFT", "eWallet", "Cash"];
 
 const DAYS_OF_WEEK = [
   "Monday",
@@ -281,6 +324,13 @@ const formatDisplayPhone = (phone: string): string => {
   return phone;
 };
 
+const normalizePaymentMethod = (raw?: string | null): PaymentMethod => {
+  const val = (raw || "").toLowerCase();
+  if (val.includes("cash")) return "Cash";
+  if (val.includes("wallet")) return "eWallet";
+  return "EFT";
+};
+
 const splitNameAndAddress = (
   rawName: string,
   rawAddress?: string | null
@@ -304,6 +354,20 @@ const combineNameAndAddress = (name: string, address: string): string => {
   const n = name.trim();
   const a = address.trim();
   return a ? `${n} (${a})` : n;
+};
+
+const formatWhatsAppItalic = (text: string, enableItalic: boolean): string => {
+  const trimmed = text.trim();
+  if (!enableItalic || !trimmed) return trimmed;
+  return trimmed
+    .split(/\r?\n/)
+    .map((line) => {
+      const cleanLine = line.trim();
+      if (!cleanLine) return "";
+      if (cleanLine.startsWith("_") && cleanLine.endsWith("_")) return cleanLine;
+      return `_${cleanLine}_`;
+    })
+    .join("\n");
 };
 
 const normalizePaymentDate = (raw: string): string => {
@@ -423,11 +487,7 @@ const parseClientCSV = (csvText: string): ImportedClientCandidate[] => {
 
       const rawMethod =
         methodIdx !== -1 ? (cols[methodIdx] || "").toLowerCase() : "";
-      const paymentMethod: PaymentMethod = rawMethod.includes("cash")
-        ? "Cash"
-        : rawMethod.includes("wallet")
-        ? "eWallet"
-        : "EFT";
+      const paymentMethod: PaymentMethod = normalizePaymentMethod(rawMethod);
 
       const isPaid = totalPaid > 0 || Boolean(latestDate);
       const expectedAmount =
@@ -475,10 +535,10 @@ export default function BusinessTrackerApp({
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>("");
   const [selectedMonth, setSelectedMonth] = useState<string>("2026-12");
 
-  // Top-level separate pages: Clients & Income | Expenses & Wages | Area Timetable
+  // Top-level separate pages
   const [activePage, setActivePage] = useState<MainPage>("clients");
 
-  // Onboarding form for creating the user's very first company workspace
+  // Onboarding form
   const [firstCompanyForm, setFirstCompanyForm] = useState({
     name: "",
     startMonth: "2026-12",
@@ -501,11 +561,33 @@ export default function BusinessTrackerApp({
   const [editInvoiceRunDay, setEditInvoiceRunDay] = useState(21);
   const [deleteConfirmText, setDeleteConfirmText] = useState("");
 
-  // Client Page sub-tab & filters
+  // Client View Mode: Monthly Contracts | Ad-Hoc Jobs | Inactive / Past
+  const [clientViewMode, setClientViewMode] = useState<ClientViewMode>("monthly");
   const [clientTab, setClientTab] = useState<"unpaid" | "paid">("unpaid");
   const [onlyUninvoicedFilter, setOnlyUninvoicedFilter] = useState(false);
   const [onlyArrearsFilter, setOnlyArrearsFilter] = useState(false);
   const [clientSearchQuery, setClientSearchQuery] = useState("");
+
+  // Editable WhatsApp & Email Templates Modal
+  const [showTemplatesModal, setShowTemplatesModal] = useState(false);
+  const [templatesForm, setTemplatesForm] = useState({
+    waReminderTemplate: DEFAULT_WA_REMINDER,
+    waReceiptTemplate: DEFAULT_WA_RECEIPT,
+    emailReminderTemplate: DEFAULT_EMAIL_REMINDER,
+    emailReceiptTemplate: DEFAULT_EMAIL_RECEIPT,
+    waItalic: true,
+  });
+
+  // Ad-Hoc Job Modal (add multiple jobs/payments per ad-hoc client in the same month)
+  const [adHocTargetClient, setAdHocTargetClient] = useState<Client | null>(null);
+  const [newAdHocJobForm, setNewAdHocJobForm] = useState({
+    jobDate: getLocalTodayISO(),
+    description: "",
+    quotedAmount: "",
+    status: "Paid" as AdHocJobStatus,
+    paymentMethod: "EFT" as PaymentMethod,
+    paidDate: getLocalTodayISO(),
+  });
 
   // Expenses & Payroll Page search & cycle filter
   const [expenseSearchQuery, setExpenseSearchQuery] = useState("");
@@ -584,16 +666,21 @@ export default function BusinessTrackerApp({
     email: "",
     preferredContact: "WhatsApp" as ContactChannel,
     expectedAmount: "",
+    amountPaid: "",
+    paymentMethod: "EFT" as PaymentMethod,
+    paidDate: getLocalTodayISO(),
     serviceType: "Monthly" as "Monthly" | "Ad-Hoc",
+    clientStatus: "Active" as "Active" | "Inactive",
   });
 
-  // Staff Add/Edit Modal State (One-Go Entry)
+  // Staff Add/Edit Modal State
   const [showStaffModal, setShowStaffModal] = useState(false);
   const [editingStaff, setEditingStaff] = useState<StaffMember | null>(null);
   const [staffForm, setStaffForm] = useState({
     name: "",
     role: "Field Crew",
     payCycle: "Fortnightly" as PayCycle,
+    paymentMethod: "EFT" as PaymentMethod,
     defaultWage: "",
   });
 
@@ -621,6 +708,10 @@ export default function BusinessTrackerApp({
     preferredContact: "WhatsApp" as ContactChannel,
     expectedAmount: "",
     serviceType: "Monthly" as "Monthly" | "Ad-Hoc",
+    firstJobDescription: "",
+    firstJobDate: getLocalTodayISO(),
+    firstJobStatus: "Unpaid" as AdHocJobStatus,
+    firstJobMethod: "EFT" as PaymentMethod,
   });
 
   // Add / Edit Expense Modal
@@ -631,6 +722,7 @@ export default function BusinessTrackerApp({
   const [newExpenseForm, setNewExpenseForm] = useState({
     title: "",
     category: "Fuel & Equipment",
+    paymentMethod: "EFT" as PaymentMethod,
     staffName: "",
     amount: "",
     date: getLocalTodayISO(),
@@ -672,6 +764,11 @@ export default function BusinessTrackerApp({
           : [row.start_month],
       invoiceRunDay: row.invoice_run_day ?? 21,
       isArchived: Boolean(row.is_archived),
+      waReminderTemplate: row.wa_reminder_template || DEFAULT_WA_REMINDER,
+      waReceiptTemplate: row.wa_receipt_template || DEFAULT_WA_RECEIPT,
+      emailReminderTemplate: row.email_reminder_template || DEFAULT_EMAIL_REMINDER,
+      emailReceiptTemplate: row.email_receipt_template || DEFAULT_EMAIL_RECEIPT,
+      waItalic: row.wa_italic !== undefined && row.wa_italic !== null ? Boolean(row.wa_italic) : true,
     }));
 
     setWorkspaces(mapped);
@@ -691,7 +788,7 @@ export default function BusinessTrackerApp({
     fetchWorkspaces();
   }, [fetchWorkspaces]);
 
-  // 2. Load Clients, Staff, Reminders, Expenses & Area Timetable whenever activeWorkspaceId changes
+  // 2. Load Clients, Staff, Reminders, Expenses & Area Timetable
   const fetchWorkspaceRecords = useCallback(async (wsId: string) => {
     if (!wsId) return;
     setLoadingData(true);
@@ -734,6 +831,35 @@ export default function BusinessTrackerApp({
     setClients(
       (clientsRes.data || []).map((c) => {
         const { cleanName, cleanAddress } = splitNameAndAddress(c.name, c.address);
+        const parsedServiceType = (c.service_type || "Monthly") as
+          | "Monthly"
+          | "Ad-Hoc";
+        let rawJobs: AdHocJobEntry[] = Array.isArray(c.adhoc_jobs)
+          ? c.adhoc_jobs
+          : [];
+
+        // Backfill legacy Ad-Hoc rows that had an amount before adhoc_jobs existed
+        if (
+          parsedServiceType === "Ad-Hoc" &&
+          rawJobs.length === 0 &&
+          (Number(c.expected_amount) > 0 || Number(c.amount_paid) > 0)
+        ) {
+          rawJobs = [
+            {
+              id: `legacy-${c.id}`,
+              jobDate: c.paid_date || `${c.billing_month}-01`,
+              description: c.payment_note || "Once-Off Service",
+              quotedAmount: Number(c.expected_amount) || Number(c.amount_paid) || 0,
+              amountPaid: c.status === "paid" ? Number(c.amount_paid) || 0 : 0,
+              status: c.status === "paid" ? "Paid" : "Unpaid",
+              paymentMethod: c.payment_method
+                ? normalizePaymentMethod(c.payment_method)
+                : undefined,
+              paidDate: c.paid_date || undefined,
+            },
+          ];
+        }
+
         return {
           id: c.id,
           workspaceId: c.workspace_id,
@@ -748,11 +874,18 @@ export default function BusinessTrackerApp({
           amountPaid: Number(c.amount_paid) || 0,
           creditBalance: Number(c.credit_balance) || 0,
           paymentNote: c.payment_note || undefined,
-          serviceType: (c.service_type || "Monthly") as "Monthly" | "Ad-Hoc",
+          serviceType: parsedServiceType,
+          clientStatus: (c.client_status === "Inactive"
+            ? "Inactive"
+            : "Active") as "Active" | "Inactive",
+          adhocJobs: rawJobs,
           invoiceSent: Boolean(c.invoice_sent),
           reminderSent: Boolean(c.reminder_sent),
+          receiptSent: Boolean(c.receipt_sent),
           status: (c.status || "unpaid") as "unpaid" | "paid",
-          paymentMethod: (c.payment_method as PaymentMethod) || undefined,
+          paymentMethod: c.payment_method
+            ? normalizePaymentMethod(c.payment_method)
+            : undefined,
           paidDate: c.paid_date || undefined,
         };
       })
@@ -765,6 +898,7 @@ export default function BusinessTrackerApp({
         name: s.name,
         role: s.role || "Field Crew",
         payCycle: (s.pay_cycle === "Month-End" ? "Month-End" : "Fortnightly") as PayCycle,
+        paymentMethod: normalizePaymentMethod(s.payment_method),
         defaultWage: Number(s.default_wage) || 0,
         paidThisCycle: Boolean(s.paid_this_cycle),
       }))
@@ -793,6 +927,7 @@ export default function BusinessTrackerApp({
       billingMonth: e.billing_month,
       title: e.title,
       category: e.category,
+      paymentMethod: normalizePaymentMethod(e.payment_method),
       staffId: e.staff_id || undefined,
       staffName: e.staff_name || undefined,
       amount: Number(e.amount) || 0,
@@ -850,6 +985,65 @@ export default function BusinessTrackerApp({
     setClientSearchQuery("");
     setExpenseSearchQuery("");
     setReminderWidgetMinimized(false);
+  };
+
+  // Editable WhatsApp & Email Templates Modal
+  const openTemplatesModal = () => {
+    if (!activeWorkspace) return;
+    setTemplatesForm({
+      waReminderTemplate: activeWorkspace.waReminderTemplate,
+      waReceiptTemplate: activeWorkspace.waReceiptTemplate,
+      emailReminderTemplate: activeWorkspace.emailReminderTemplate,
+      emailReceiptTemplate: activeWorkspace.emailReceiptTemplate,
+      waItalic: activeWorkspace.waItalic,
+    });
+    setShowTemplatesModal(true);
+  };
+
+  const handleSaveTemplates = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeWorkspace) return;
+    setSaving(true);
+    setDbError(null);
+
+    const { error } = await supabase
+      .from("workspaces")
+      .update({
+        wa_reminder_template: templatesForm.waReminderTemplate.trim() || DEFAULT_WA_REMINDER,
+        wa_receipt_template: templatesForm.waReceiptTemplate.trim() || DEFAULT_WA_RECEIPT,
+        email_reminder_template:
+          templatesForm.emailReminderTemplate.trim() || DEFAULT_EMAIL_REMINDER,
+        email_receipt_template:
+          templatesForm.emailReceiptTemplate.trim() || DEFAULT_EMAIL_RECEIPT,
+        wa_italic: templatesForm.waItalic,
+      })
+      .eq("id", activeWorkspace.id);
+
+    setSaving(false);
+    if (error) {
+      setDbError(error.message);
+      return;
+    }
+
+    setWorkspaces((prev) =>
+      prev.map((w) =>
+        w.id === activeWorkspace.id
+          ? {
+              ...w,
+              waReminderTemplate:
+                templatesForm.waReminderTemplate.trim() || DEFAULT_WA_REMINDER,
+              waReceiptTemplate:
+                templatesForm.waReceiptTemplate.trim() || DEFAULT_WA_RECEIPT,
+              emailReminderTemplate:
+                templatesForm.emailReminderTemplate.trim() || DEFAULT_EMAIL_REMINDER,
+              emailReceiptTemplate:
+                templatesForm.emailReceiptTemplate.trim() || DEFAULT_EMAIL_RECEIPT,
+              waItalic: templatesForm.waItalic,
+            }
+          : w
+      )
+    );
+    setShowTemplatesModal(false);
   };
 
   // Manage Company Modal
@@ -1004,6 +1198,11 @@ export default function BusinessTrackerApp({
         available_months: [firstCompanyForm.startMonth],
         invoice_run_day: Number(firstCompanyForm.invoiceRunDay) || 21,
         is_archived: false,
+        wa_reminder_template: DEFAULT_WA_REMINDER,
+        wa_receipt_template: DEFAULT_WA_RECEIPT,
+        email_reminder_template: DEFAULT_EMAIL_REMINDER,
+        email_receipt_template: DEFAULT_EMAIL_RECEIPT,
+        wa_italic: true,
       })
       .select("*")
       .single();
@@ -1022,6 +1221,11 @@ export default function BusinessTrackerApp({
       availableMonths: data.available_months,
       invoiceRunDay: data.invoice_run_day,
       isArchived: Boolean(data.is_archived),
+      waReminderTemplate: data.wa_reminder_template || DEFAULT_WA_REMINDER,
+      waReceiptTemplate: data.wa_receipt_template || DEFAULT_WA_RECEIPT,
+      emailReminderTemplate: data.email_reminder_template || DEFAULT_EMAIL_REMINDER,
+      emailReceiptTemplate: data.email_receipt_template || DEFAULT_EMAIL_RECEIPT,
+      waItalic: true,
     };
     setWorkspaces((prev) => [...prev, createdWs]);
     setActiveWorkspaceId(createdWs.id);
@@ -1044,6 +1248,11 @@ export default function BusinessTrackerApp({
         available_months: [newCompanyForm.startMonth],
         invoice_run_day: Number(newCompanyForm.invoiceRunDay) || 21,
         is_archived: false,
+        wa_reminder_template: DEFAULT_WA_REMINDER,
+        wa_receipt_template: DEFAULT_WA_RECEIPT,
+        email_reminder_template: DEFAULT_EMAIL_REMINDER,
+        email_receipt_template: DEFAULT_EMAIL_RECEIPT,
+        wa_italic: true,
       })
       .select("*")
       .single();
@@ -1062,6 +1271,11 @@ export default function BusinessTrackerApp({
       availableMonths: data.available_months,
       invoiceRunDay: data.invoice_run_day,
       isArchived: Boolean(data.is_archived),
+      waReminderTemplate: data.wa_reminder_template || DEFAULT_WA_REMINDER,
+      waReceiptTemplate: data.wa_receipt_template || DEFAULT_WA_RECEIPT,
+      emailReminderTemplate: data.email_reminder_template || DEFAULT_EMAIL_REMINDER,
+      emailReceiptTemplate: data.email_receipt_template || DEFAULT_EMAIL_RECEIPT,
+      waItalic: true,
     };
     setWorkspaces((prev) => [...prev, createdWs]);
     setActiveWorkspaceId(createdWs.id);
@@ -1096,17 +1310,19 @@ export default function BusinessTrackerApp({
     setSelectedMonth(prevMonth);
   };
 
-  // Compute Arrears & Skipped Months per client
+  // Compute Arrears & Skipped Months per Monthly client
   const clientArrearsMap = useMemo(() => {
     const map = new Map<string, ClientArrearsInfo>();
     const byName = new Map<string, Client[]>();
 
-    clients.forEach((c) => {
-      const key = combineNameAndAddress(c.name, c.address).toLowerCase();
-      const list = byName.get(key) || [];
-      list.push(c);
-      byName.set(key, list);
-    });
+    clients
+      .filter((c) => c.serviceType === "Monthly" && c.clientStatus === "Active")
+      .forEach((c) => {
+        const key = combineNameAndAddress(c.name, c.address).toLowerCase();
+        const list = byName.get(key) || [];
+        list.push(c);
+        byName.set(key, list);
+      });
 
     byName.forEach((records, key) => {
       const priorRecords = records.filter((r) => r.billingMonth < selectedMonth);
@@ -1124,9 +1340,7 @@ export default function BusinessTrackerApp({
       const unpaidPriorMonths = Array.from(unpaidMonthSet).sort();
 
       const skippedMonths: string[] = [];
-      const isMonthly = records.some((r) => r.serviceType === "Monthly");
-
-      if (isMonthly && priorRecords.length > 0) {
+      if (priorRecords.length > 0) {
         const recordedMonths = new Set(priorRecords.map((r) => r.billingMonth));
         const earliestMonth = Array.from(recordedMonths).sort()[0];
         const expectedSpan = getMonthsBetween(earliestMonth, selectedMonth);
@@ -1160,8 +1374,13 @@ export default function BusinessTrackerApp({
     const phoneDigits = client.phone.replace(/\D/g, "");
     const displayPhone = formatDisplayPhone(client.phone).toLowerCase();
     const emailLower = client.email.toLowerCase();
+    const methodLower = (client.paymentMethod || "").toLowerCase();
     const expectedStr = String(client.expectedAmount);
     const paidStr = String(client.amountPaid);
+    const jobText = client.adhocJobs
+      .map((j) => `${j.description} ${j.jobDate} ${j.quotedAmount}`)
+      .join(" ")
+      .toLowerCase();
 
     if (nameLower === trimmed || addrLower === trimmed) return 100;
     if (nameLower.startsWith(trimmed) || addrLower.startsWith(trimmed)) return 85;
@@ -1183,6 +1402,8 @@ export default function BusinessTrackerApp({
       phoneDigits.includes(compactQuery) ||
       displayPhone.includes(trimmed) ||
       emailLower.includes(trimmed) ||
+      methodLower.includes(trimmed) ||
+      jobText.includes(trimmed) ||
       (cleanNumericQuery &&
         (expectedStr.includes(cleanNumericQuery) || paidStr.includes(cleanNumericQuery))) ||
       (client.paymentNote || "").toLowerCase().includes(trimmed)
@@ -1192,12 +1413,74 @@ export default function BusinessTrackerApp({
     return 0;
   }, []);
 
-  const monthClients = clients.filter((c) => c.billingMonth === selectedMonth);
-  const unpaidClients = monthClients.filter((c) => c.status === "unpaid");
-  const paidClients = monthClients.filter((c) => c.status === "paid");
+  // Partition clients cleanly into Monthly Contracts, Ad-Hoc Jobs, and Inactive / Past
+  const monthActiveClients = useMemo(
+    () =>
+      clients.filter(
+        (c) => c.billingMonth === selectedMonth && c.clientStatus === "Active"
+      ),
+    [clients, selectedMonth]
+  );
+
+  const monthlyContracts = useMemo(
+    () => monthActiveClients.filter((c) => c.serviceType === "Monthly"),
+    [monthActiveClients]
+  );
+
+  const unpaidMonthlyClients = useMemo(
+    () => monthlyContracts.filter((c) => c.status === "unpaid"),
+    [monthlyContracts]
+  );
+
+  const paidMonthlyClients = useMemo(
+    () => monthlyContracts.filter((c) => c.status === "paid"),
+    [monthlyContracts]
+  );
+
+  // Ad-hoc clients: show active ad-hoc clients from selectedMonth OR any active ad-hoc client
+  // with jobs in selectedMonth (so ad-hoc clients never get lost across months)
+  const adHocClientsList = useMemo(() => {
+    const activeAdHoc = clients.filter(
+      (c) => c.serviceType === "Ad-Hoc" && c.clientStatus === "Active"
+    );
+    const inSelectedMonth = activeAdHoc.filter(
+      (c) =>
+        c.billingMonth === selectedMonth ||
+        c.adhocJobs.some((j) => j.jobDate.startsWith(selectedMonth))
+    );
+    return inSelectedMonth;
+  }, [clients, selectedMonth]);
+
+  // Deduplicated Inactive / Past clients across the workspace
+  const inactiveClientsList = useMemo(() => {
+    const seen = new Set<string>();
+    return clients
+      .filter((c) => c.clientStatus === "Inactive")
+      .filter((c) => {
+        const key = combineNameAndAddress(c.name, c.address).toLowerCase();
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+  }, [clients]);
+
+  // Detect duplicate monthly clients in selectedMonth
+  const duplicateClientIds = useMemo(() => {
+    const seen = new Set<string>();
+    const dupIds: string[] = [];
+    monthlyContracts.forEach((c) => {
+      const signature = `${combineNameAndAddress(c.name, c.address).toLowerCase()}|${c.status}|${c.expectedAmount}|${c.amountPaid}`;
+      if (seen.has(signature)) {
+        dupIds.push(c.id);
+      } else {
+        seen.add(signature);
+      }
+    });
+    return dupIds;
+  }, [monthlyContracts]);
 
   const clientsInArrearsCount = useMemo(() => {
-    return unpaidClients.filter((c) => {
+    return unpaidMonthlyClients.filter((c) => {
       const key = combineNameAndAddress(c.name, c.address).toLowerCase();
       const info = clientArrearsMap.get(key);
       return (
@@ -1205,11 +1488,11 @@ export default function BusinessTrackerApp({
         (info.unpaidPriorMonths.length > 0 || info.skippedMonths.length > 0)
       );
     }).length;
-  }, [unpaidClients, clientArrearsMap]);
+  }, [unpaidMonthlyClients, clientArrearsMap]);
 
-  // Filtered & Pop-to-Top Sorted Unpaid Clients
+  // Filtered & Pop-to-Top Sorted Monthly Unpaid Clients
   const displayedUnpaidClients = useMemo(() => {
-    const filtered = unpaidClients.filter((c) => {
+    const filtered = unpaidMonthlyClients.filter((c) => {
       if (clientSearchQuery.trim() && getClientMatchScore(c, clientSearchQuery) === 0) {
         return false;
       }
@@ -1232,7 +1515,7 @@ export default function BusinessTrackerApp({
         getClientMatchScore(a, clientSearchQuery)
     );
   }, [
-    unpaidClients,
+    unpaidMonthlyClients,
     clientSearchQuery,
     onlyUninvoicedFilter,
     onlyArrearsFilter,
@@ -1240,9 +1523,9 @@ export default function BusinessTrackerApp({
     getClientMatchScore,
   ]);
 
-  // Filtered & Pop-to-Top Sorted Paid Clients
+  // Filtered & Pop-to-Top Sorted Monthly Paid Clients
   const displayedPaidClients = useMemo(() => {
-    const filtered = paidClients.filter((c) =>
+    const filtered = paidMonthlyClients.filter((c) =>
       clientSearchQuery.trim() ? getClientMatchScore(c, clientSearchQuery) > 0 : true
     );
     if (!clientSearchQuery.trim()) return filtered;
@@ -1251,11 +1534,66 @@ export default function BusinessTrackerApp({
         getClientMatchScore(b, clientSearchQuery) -
         getClientMatchScore(a, clientSearchQuery)
     );
-  }, [paidClients, clientSearchQuery, getClientMatchScore]);
+  }, [paidMonthlyClients, clientSearchQuery, getClientMatchScore]);
+
+  // Filtered & Pop-to-Top Sorted Ad-Hoc Clients
+  const displayedAdHocClients = useMemo(() => {
+    const filtered = adHocClientsList.filter((c) =>
+      clientSearchQuery.trim() ? getClientMatchScore(c, clientSearchQuery) > 0 : true
+    );
+    if (!clientSearchQuery.trim()) return filtered;
+    return [...filtered].sort(
+      (a, b) =>
+        getClientMatchScore(b, clientSearchQuery) -
+        getClientMatchScore(a, clientSearchQuery)
+    );
+  }, [adHocClientsList, clientSearchQuery, getClientMatchScore]);
+
+  // Filtered & Pop-to-Top Sorted Inactive Clients
+  const displayedInactiveClients = useMemo(() => {
+    const filtered = inactiveClientsList.filter((c) =>
+      clientSearchQuery.trim() ? getClientMatchScore(c, clientSearchQuery) > 0 : true
+    );
+    if (!clientSearchQuery.trim()) return filtered;
+    return [...filtered].sort(
+      (a, b) =>
+        getClientMatchScore(b, clientSearchQuery) -
+        getClientMatchScore(a, clientSearchQuery)
+    );
+  }, [inactiveClientsList, clientSearchQuery, getClientMatchScore]);
 
   const monthExpenses = expenses.filter((e) => e.billingMonth === selectedMonth);
 
-  // Expenses & Staff Search Score (pops matches straight to top)
+  // Detect duplicate staff & duplicate expenses/wages
+  const duplicateStaffIds = useMemo(() => {
+    const seen = new Set<string>();
+    const dupIds: string[] = [];
+    staffList.forEach((s) => {
+      const signature = `${s.name.trim().toLowerCase()}|${s.payCycle}`;
+      if (seen.has(signature)) {
+        dupIds.push(s.id);
+      } else {
+        seen.add(signature);
+      }
+    });
+    return dupIds;
+  }, [staffList]);
+
+  const duplicateExpenseIds = useMemo(() => {
+    const seen = new Set<string>();
+    const dupIds: string[] = [];
+    monthExpenses.forEach((e) => {
+      const signature = `${e.title.trim().toLowerCase()}|${e.amount}|${e.date}`;
+      if (seen.has(signature)) {
+        dupIds.push(e.id);
+      } else {
+        seen.add(signature);
+      }
+    });
+    return dupIds;
+  }, [monthExpenses]);
+
+  // Expenses & Staff Search Score
   const getStaffMatchScore = useCallback((staff: StaffMember, query: string) => {
     const trimmed = query.trim().toLowerCase();
     if (!trimmed) return 1;
@@ -1263,6 +1601,7 @@ export default function BusinessTrackerApp({
     const nameLower = staff.name.toLowerCase();
     const roleLower = staff.role.toLowerCase();
     const cycleLower = staff.payCycle.toLowerCase();
+    const methodLower = staff.paymentMethod.toLowerCase();
     const wageStr = String(staff.defaultWage);
 
     if (nameLower === trimmed) return 100;
@@ -1272,6 +1611,7 @@ export default function BusinessTrackerApp({
       nameLower.includes(trimmed) ||
       roleLower.includes(trimmed) ||
       cycleLower.includes(trimmed) ||
+      methodLower.includes(trimmed) ||
       (cleanNum && wageStr.includes(cleanNum))
     ) {
       return 60;
@@ -1285,6 +1625,7 @@ export default function BusinessTrackerApp({
     const cleanNum = trimmed.replace(/^r\s*/i, "").replace(/,/g, "");
     const titleLower = exp.title.toLowerCase();
     const catLower = exp.category.toLowerCase();
+    const methodLower = exp.paymentMethod.toLowerCase();
     const staffLower = (exp.staffName || "").toLowerCase();
     const amtStr = String(exp.amount);
 
@@ -1294,6 +1635,7 @@ export default function BusinessTrackerApp({
     if (
       titleLower.includes(trimmed) ||
       catLower.includes(trimmed) ||
+      methodLower.includes(trimmed) ||
       staffLower.includes(trimmed) ||
       (cleanNum && amtStr.includes(cleanNum)) ||
       exp.date.includes(trimmed)
@@ -1342,7 +1684,7 @@ export default function BusinessTrackerApp({
     return daysLeft <= r.leadDays;
   });
 
-  const unInvoicedCount = unpaidClients.filter((c) => !c.invoiceSent).length;
+  const unInvoicedCount = unpaidMonthlyClients.filter((c) => !c.invoiceSent).length;
   const todayDayOfMonth = new Date().getDate();
   const invoiceRunDay = activeWorkspace?.invoiceRunDay ?? 21;
   const daysUntilInvoiceDay = invoiceRunDay - todayDayOfMonth;
@@ -1353,10 +1695,39 @@ export default function BusinessTrackerApp({
   const totalPendingReminders =
     activePopUpReminders.length + (showInvoiceRunReminder ? 1 : 0);
 
-  // Financial Calculations
+  // Unified Financial Calculations (Monthly Contracts + Ad-Hoc Jobs in selectedMonth)
   const financials = useMemo(() => {
-    const totalIncome = paidClients.reduce((sum, c) => sum + c.amountPaid, 0);
-    const pendingIncome = unpaidClients.reduce((sum, c) => sum + c.expectedAmount, 0);
+    const monthlyCollected = paidMonthlyClients.reduce(
+      (sum, c) => sum + c.amountPaid,
+      0
+    );
+    const monthlyPending = unpaidMonthlyClients.reduce(
+      (sum, c) => sum + c.expectedAmount,
+      0
+    );
+
+    let adHocCollected = 0;
+    let adHocPending = 0;
+    let eftAdHoc = 0;
+    let ewalletAdHoc = 0;
+    let cashAdHoc = 0;
+
+    adHocClientsList.forEach((client) => {
+      client.adhocJobs.forEach((job) => {
+        if (job.status === "Paid") {
+          const paidVal = job.amountPaid || job.quotedAmount;
+          adHocCollected += paidVal;
+          if (job.paymentMethod === "eWallet") ewalletAdHoc += paidVal;
+          else if (job.paymentMethod === "Cash") cashAdHoc += paidVal;
+          else eftAdHoc += paidVal;
+        } else if (job.status === "Unpaid") {
+          adHocPending += job.quotedAmount;
+        }
+      });
+    });
+
+    const totalIncome = monthlyCollected + adHocCollected;
+    const pendingIncome = monthlyPending + adHocPending;
     const totalExpectedBilling = totalIncome + pendingIncome;
     const collectionPercent =
       totalExpectedBilling > 0
@@ -1365,7 +1736,12 @@ export default function BusinessTrackerApp({
 
     const totalExpenses = monthExpenses.reduce((sum, e) => sum + e.amount, 0);
     const wagesTotal = monthExpenses
-      .filter((e) => e.staffId || e.category.toLowerCase().includes("wage") || e.category.toLowerCase().includes("salar"))
+      .filter(
+        (e) =>
+          e.staffId ||
+          e.category.toLowerCase().includes("wage") ||
+          e.category.toLowerCase().includes("salar")
+      )
       .reduce((sum, e) => sum + e.amount, 0);
     const operatingExpensesTotal = totalExpenses - wagesTotal;
 
@@ -1374,15 +1750,18 @@ export default function BusinessTrackerApp({
       .reduce((sum, r) => sum + r.amount, 0);
     const netBalance = totalIncome - totalExpenses;
 
-    const eftTotal = paidClients
-      .filter((c) => c.paymentMethod === "EFT")
-      .reduce((s, c) => s + c.amountPaid, 0);
-    const ewalletTotal = paidClients
-      .filter((c) => c.paymentMethod === "eWallet")
-      .reduce((s, c) => s + c.amountPaid, 0);
-    const cashTotal = paidClients
-      .filter((c) => c.paymentMethod === "Cash")
-      .reduce((s, c) => s + c.amountPaid, 0);
+    const eftTotal =
+      paidMonthlyClients
+        .filter((c) => c.paymentMethod === "EFT")
+        .reduce((s, c) => s + c.amountPaid, 0) + eftAdHoc;
+    const ewalletTotal =
+      paidMonthlyClients
+        .filter((c) => c.paymentMethod === "eWallet")
+        .reduce((s, c) => s + c.amountPaid, 0) + ewalletAdHoc;
+    const cashTotal =
+      paidMonthlyClients
+        .filter((c) => c.paymentMethod === "Cash")
+        .reduce((s, c) => s + c.amountPaid, 0) + cashAdHoc;
 
     let status: "healthy" | "danger" | "loss" = "healthy";
     let advice = `Cash flow for ${formatMonthLabel(
@@ -1394,7 +1773,7 @@ export default function BusinessTrackerApp({
       const deficit = totalExpenses - totalIncome;
       advice = `Currently at a loss of R${deficit.toLocaleString()} for ${formatMonthLabel(
         selectedMonth
-      )}. Follow up on ${unpaidClients.length} unpaid client(s) worth R${pendingIncome.toLocaleString()}.`;
+      )}. Follow up on unpaid balances worth R${pendingIncome.toLocaleString()}.`;
     } else if (
       (totalIncome > 0 && totalExpenses / totalIncome >= 0.75) ||
       netBalance < upcomingBillsTotal
@@ -1409,6 +1788,8 @@ export default function BusinessTrackerApp({
     }
 
     return {
+      monthlyCollected,
+      adHocCollected,
       totalIncome,
       pendingIncome,
       totalExpectedBilling,
@@ -1423,7 +1804,14 @@ export default function BusinessTrackerApp({
       status,
       advice,
     };
-  }, [paidClients, unpaidClients, monthExpenses, reminders, selectedMonth]);
+  }, [
+    paidMonthlyClients,
+    unpaidMonthlyClients,
+    adHocClientsList,
+    monthExpenses,
+    reminders,
+    selectedMonth,
+  ]);
 
   const formatDisplayDate = (isoDate?: string) => {
     if (!isoDate) return "";
@@ -1441,6 +1829,334 @@ export default function BusinessTrackerApp({
     if (days === 0) return "Today";
     if (days === 1) return "Tomorrow";
     return `In ${days} days`;
+  };
+
+  // Render template placeholders dynamically
+  const renderMessageTemplate = (
+    template: string,
+    vars: {
+      name: string;
+      address: string;
+      amount: number;
+      month: string;
+      arrears: string;
+      method: string;
+      date: string;
+      company: string;
+    }
+  ) => {
+    const addrFormatted = vars.address ? ` (${vars.address})` : "";
+    return template
+      .replace(/\{Name\}/gi, vars.name)
+      .replace(/\{Address\}/gi, addrFormatted)
+      .replace(/\{Amount\}/gi, vars.amount.toLocaleString())
+      .replace(/\{Month\}/gi, vars.month)
+      .replace(/\{Arrears\}/gi, vars.arrears)
+      .replace(/\{Method\}/gi, vars.method)
+      .replace(/\{Date\}/gi, vars.date)
+      .replace(/\{Company\}/gi, vars.company);
+  };
+
+  // Move mistakenly Paid monthly client back to Unpaid
+  const handleMoveBackToUnpaid = async (client: Client) => {
+    if (
+      !confirm(
+        `Move ${client.name}${
+          client.address ? ` (${client.address})` : ""
+        } back to Unpaid for ${formatMonthLabel(selectedMonth)}?`
+      )
+    ) {
+      return;
+    }
+    setSaving(true);
+    setDbError(null);
+
+    const restoredExpected =
+      client.expectedAmount > 0 ? client.expectedAmount : client.baseMonthlyRate;
+
+    const { error } = await supabase
+      .from("clients")
+      .update({
+        status: "unpaid",
+        expected_amount: restoredExpected,
+        amount_paid: 0,
+        credit_balance: 0,
+        payment_method: null,
+        paid_date: null,
+        receipt_sent: false,
+        payment_note: "Moved back from Paid to Unpaid",
+      })
+      .eq("id", client.id);
+
+    setSaving(false);
+    if (error) {
+      setDbError(error.message);
+      return;
+    }
+
+    await fetchWorkspaceRecords(activeWorkspaceId);
+    setClientTab("unpaid");
+  };
+
+  // Toggle Active <-> Inactive / Past client status
+  const handleToggleClientActiveStatus = async (
+    client: Client,
+    nextStatus: "Active" | "Inactive"
+  ) => {
+    setSaving(true);
+    setDbError(null);
+    const oldStoredName = combineNameAndAddress(client.name, client.address);
+
+    const { error } = await supabase
+      .from("clients")
+      .update({ client_status: nextStatus })
+      .eq("workspace_id", activeWorkspaceId)
+      .eq("name", oldStoredName);
+
+    setSaving(false);
+    if (error) {
+      setDbError(error.message);
+      return;
+    }
+
+    setClients((prev) =>
+      prev.map((c) =>
+        combineNameAndAddress(c.name, c.address).toLowerCase() ===
+        oldStoredName.toLowerCase()
+          ? { ...c, clientStatus: nextStatus }
+          : c
+      )
+    );
+  };
+
+  // Ad-Hoc Multi-Job & Multi-Payment Actions
+  const openAddAdHocJobModal = (client: Client) => {
+    setAdHocTargetClient(client);
+    setNewAdHocJobForm({
+      jobDate: getLocalTodayISO(),
+      description: "",
+      quotedAmount: "",
+      status: "Paid",
+      paymentMethod: "EFT",
+      paidDate: getLocalTodayISO(),
+    });
+  };
+
+  const handleSaveAdHocJob = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adHocTargetClient || !newAdHocJobForm.quotedAmount) return;
+    setSaving(true);
+    setDbError(null);
+
+    const quote = parseFloat(newAdHocJobForm.quotedAmount) || 0;
+    const isPaid = newAdHocJobForm.status === "Paid";
+
+    const newEntry: AdHocJobEntry = {
+      id: `job-${Date.now()}`,
+      jobDate: newAdHocJobForm.jobDate,
+      description: newAdHocJobForm.description.trim() || "Once-Off Job",
+      quotedAmount: quote,
+      amountPaid: isPaid ? quote : 0,
+      status: newAdHocJobForm.status,
+      paymentMethod: isPaid ? newAdHocJobForm.paymentMethod : undefined,
+      paidDate: isPaid ? newAdHocJobForm.paidDate : undefined,
+    };
+
+    const updatedJobs = [...adHocTargetClient.adhocJobs, newEntry];
+    const totalExpected = updatedJobs.reduce((s, j) => s + j.quotedAmount, 0);
+    const totalPaid = updatedJobs
+      .filter((j) => j.status === "Paid")
+      .reduce((s, j) => s + j.amountPaid, 0);
+    const allPaid =
+      updatedJobs.length > 0 && updatedJobs.every((j) => j.status === "Paid");
+
+    const { error } = await supabase
+      .from("clients")
+      .update({
+        adhoc_jobs: updatedJobs,
+        expected_amount: totalExpected,
+        amount_paid: totalPaid,
+        status: allPaid ? "paid" : "unpaid",
+        payment_method: isPaid
+          ? newAdHocJobForm.paymentMethod
+          : adHocTargetClient.paymentMethod || null,
+        paid_date: isPaid
+          ? newAdHocJobForm.paidDate
+          : adHocTargetClient.paidDate || null,
+        client_status: "Active",
+      })
+      .eq("id", adHocTargetClient.id);
+
+    setSaving(false);
+    if (error) {
+      setDbError(error.message);
+      return;
+    }
+
+    await fetchWorkspaceRecords(activeWorkspaceId);
+    setAdHocTargetClient(null);
+  };
+
+  const handleToggleAdHocJobPaidStatus = async (
+    client: Client,
+    jobId: string,
+    targetStatus: AdHocJobStatus,
+    chosenMethod: PaymentMethod = "EFT"
+  ) => {
+    setSaving(true);
+    const updatedJobs = client.adhocJobs.map((j) => {
+      if (j.id !== jobId) return j;
+      if (targetStatus === "Paid") {
+        return {
+          ...j,
+          status: "Paid" as AdHocJobStatus,
+          amountPaid: j.quotedAmount,
+          paymentMethod: j.paymentMethod || chosenMethod,
+          paidDate: j.paidDate || getLocalTodayISO(),
+        };
+      }
+      return {
+        ...j,
+        status: targetStatus,
+        amountPaid: 0,
+        paymentMethod: undefined,
+        paidDate: undefined,
+      };
+    });
+
+    const totalExpected = updatedJobs.reduce((s, j) => s + j.quotedAmount, 0);
+    const totalPaid = updatedJobs
+      .filter((j) => j.status === "Paid")
+      .reduce((s, j) => s + j.amountPaid, 0);
+    const allPaid =
+      updatedJobs.length > 0 && updatedJobs.every((j) => j.status === "Paid");
+
+    await supabase
+      .from("clients")
+      .update({
+        adhoc_jobs: updatedJobs,
+        expected_amount: totalExpected,
+        amount_paid: totalPaid,
+        status: allPaid ? "paid" : "unpaid",
+        receipt_sent: allPaid ? client.receiptSent : false,
+      })
+      .eq("id", client.id);
+
+    await fetchWorkspaceRecords(activeWorkspaceId);
+    setSaving(false);
+  };
+
+  const handleDeleteAdHocJob = async (client: Client, jobId: string) => {
+    if (!confirm("Delete this job entry?")) return;
+    setSaving(true);
+    const updatedJobs = client.adhocJobs.filter((j) => j.id !== jobId);
+    const totalExpected = updatedJobs.reduce((s, j) => s + j.quotedAmount, 0);
+    const totalPaid = updatedJobs
+      .filter((j) => j.status === "Paid")
+      .reduce((s, j) => s + j.amountPaid, 0);
+    const allPaid =
+      updatedJobs.length > 0 && updatedJobs.every((j) => j.status === "Paid");
+
+    await supabase
+      .from("clients")
+      .update({
+        adhoc_jobs: updatedJobs,
+        expected_amount: totalExpected,
+        amount_paid: totalPaid,
+        status: allPaid ? "paid" : "unpaid",
+      })
+      .eq("id", client.id);
+
+    await fetchWorkspaceRecords(activeWorkspaceId);
+    setSaving(false);
+  };
+
+  // Delete Single Client or Duplicate Clients
+  const handleDeleteClient = async (client: Client) => {
+    if (
+      !confirm(
+        `Delete ${client.name}${
+          client.address ? ` (${client.address})` : ""
+        }? This cannot be undone.`
+      )
+    ) {
+      return;
+    }
+    setSaving(true);
+    const { error } = await supabase.from("clients").delete().eq("id", client.id);
+    setSaving(false);
+    if (error) {
+      setDbError(error.message);
+      return;
+    }
+    setClients((prev) => prev.filter((c) => c.id !== client.id));
+  };
+
+  const handleRemoveDuplicateClients = async () => {
+    if (duplicateClientIds.length === 0) return;
+    if (
+      !confirm(
+        `Remove ${duplicateClientIds.length} duplicate client entry(s) in ${formatMonthLabel(
+          selectedMonth
+        )}? One copy of each client will be kept.`
+      )
+    ) {
+      return;
+    }
+    setSaving(true);
+    const { error } = await supabase
+      .from("clients")
+      .delete()
+      .in("id", duplicateClientIds);
+    setSaving(false);
+    if (error) {
+      setDbError(error.message);
+      return;
+    }
+    const removeSet = new Set(duplicateClientIds);
+    setClients((prev) => prev.filter((c) => !removeSet.has(c.id)));
+  };
+
+  // Remove Duplicate Staff & Duplicate Expenses/Wages
+  const handleRemoveDuplicateExpensesAndStaff = async () => {
+    const totalDups = duplicateExpenseIds.length + duplicateStaffIds.length;
+    if (totalDups === 0) return;
+    if (
+      !confirm(
+        `Remove ${duplicateStaffIds.length} duplicate staff member(s) and ${
+          duplicateExpenseIds.length
+        } duplicate expense/wage entry(s) in ${formatMonthLabel(
+          selectedMonth
+        )}? One copy of each will be kept.`
+      )
+    ) {
+      return;
+    }
+    setSaving(true);
+    if (duplicateStaffIds.length > 0) {
+      const { error } = await supabase
+        .from("staff_members")
+        .delete()
+        .in("id", duplicateStaffIds);
+      if (error) {
+        setSaving(false);
+        setDbError(error.message);
+        return;
+      }
+    }
+    if (duplicateExpenseIds.length > 0) {
+      const { error } = await supabase
+        .from("expenses")
+        .delete()
+        .in("id", duplicateExpenseIds);
+      if (error) {
+        setSaving(false);
+        setDbError(error.message);
+        return;
+      }
+    }
+    await fetchWorkspaceRecords(activeWorkspaceId);
+    setSaving(false);
   };
 
   // CSV & Excel Upload Handlers
@@ -1474,7 +2190,7 @@ export default function BusinessTrackerApp({
     const sample =
       "Client Name,Property / Address,Phone / WhatsApp,Email,Client Type,Service Frequency,Payment Method,1st Payment Amount (ZAR),1st Payment Date,2nd Payment Amount (ZAR),2nd Payment Date\n" +
       "Mrs. T. Mokoena,14 Acacia Ave,082 444 9876,tmokoena@example.co.za,Residential,Monthly,EFT,850,2026-12-02,,\n" +
-      "Mr. J. Botha,8 Oak St,083 555 1122,jbotha@example.co.za,Residential,Ad-Hoc,Cash,,,,\n";
+      "Mr. J. Botha,8 Oak St,083 555 1122,jbotha@example.co.za,Residential,Ad-Hoc,Cash,650,2026-12-05,,\n";
     const blob = new Blob([sample], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -1505,25 +2221,46 @@ export default function BusinessTrackerApp({
     setSaving(true);
     setDbError(null);
 
-    const payload = chosen.map((c) => ({
-      workspace_id: activeWorkspaceId,
-      billing_month: selectedMonth,
-      name: combineNameAndAddress(c.name, c.address),
-      phone: c.phone || "27",
-      email: c.email,
-      preferred_contact: c.phone ? "WhatsApp" : "Email",
-      base_monthly_rate: c.expectedAmount,
-      expected_amount: c.expectedAmount,
-      amount_paid: c.amountPaid,
-      credit_balance: 0,
-      payment_note: c.paymentNote || null,
-      service_type: c.serviceType,
-      invoice_sent: c.status === "paid",
-      reminder_sent: false,
-      status: c.status,
-      payment_method: c.status === "paid" ? c.paymentMethod || "EFT" : null,
-      paid_date: c.status === "paid" ? c.paidDate || null : null,
-    }));
+    const payload = chosen.map((c) => {
+      const initialAdHocJobs: AdHocJobEntry[] =
+        c.serviceType === "Ad-Hoc" && (c.expectedAmount > 0 || c.amountPaid > 0)
+          ? [
+              {
+                id: `imp-job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                jobDate: c.paidDate || `${selectedMonth}-01`,
+                description: c.paymentNote || "Imported Once-Off Service",
+                quotedAmount: c.expectedAmount || c.amountPaid,
+                amountPaid: c.status === "paid" ? c.amountPaid : 0,
+                status: c.status === "paid" ? "Paid" : "Unpaid",
+                paymentMethod: c.status === "paid" ? c.paymentMethod || "EFT" : undefined,
+                paidDate: c.status === "paid" ? c.paidDate : undefined,
+              },
+            ]
+          : [];
+
+      return {
+        workspace_id: activeWorkspaceId,
+        billing_month: selectedMonth,
+        name: combineNameAndAddress(c.name, c.address),
+        phone: c.phone || "27",
+        email: c.email,
+        preferred_contact: c.phone ? "WhatsApp" : "Email",
+        base_monthly_rate: c.serviceType === "Monthly" ? c.expectedAmount : 0,
+        expected_amount: c.expectedAmount,
+        amount_paid: c.amountPaid,
+        credit_balance: 0,
+        payment_note: c.paymentNote || null,
+        service_type: c.serviceType,
+        client_status: "Active",
+        adhoc_jobs: initialAdHocJobs,
+        invoice_sent: c.status === "paid",
+        reminder_sent: false,
+        receipt_sent: false,
+        status: c.status,
+        payment_method: c.status === "paid" ? c.paymentMethod || "EFT" : null,
+        paid_date: c.status === "paid" ? c.paidDate || null : null,
+      };
+    });
 
     const CHUNK_SIZE = 100;
     for (let i = 0; i < payload.length; i += CHUNK_SIZE) {
@@ -1551,6 +2288,7 @@ export default function BusinessTrackerApp({
         billing_month: selectedMonth,
         title: rem.title,
         category: rem.category,
+        payment_method: "EFT",
         amount: rem.amount,
         date: getLocalTodayISO(),
       });
@@ -1625,7 +2363,7 @@ export default function BusinessTrackerApp({
     setReminderWidgetMinimized(false);
   };
 
-  // Backward & Forward Rollover
+  // Backward & Forward Rollover (Only rolls over Active Monthly contracts; Ad-Hoc clients have no monthly obligation)
   const handleCloseAndRolloverMonth = async () => {
     if (!activeWorkspace || !rolloverTargetMonth || rolloverTargetMonth === selectedMonth) {
       return;
@@ -1646,7 +2384,7 @@ export default function BusinessTrackerApp({
     const seenClientNames = new Set<string>();
 
     if (isBackward) {
-      monthClients.forEach((c) => {
+      monthlyContracts.forEach((c) => {
         const storedFullName = combineNameAndAddress(c.name, c.address);
         const key = storedFullName.toLowerCase();
         if (seenClientNames.has(key) || existingTargetNames.has(key)) return;
@@ -1666,23 +2404,23 @@ export default function BusinessTrackerApp({
           amount_paid: 0,
           credit_balance: 0,
           payment_note: `Copied back from ${formatMonthLabel(selectedMonth)}`,
-          service_type: c.serviceType,
+          service_type: "Monthly",
+          client_status: "Active",
+          adhoc_jobs: [],
           invoice_sent: false,
           reminder_sent: false,
+          receipt_sent: false,
           status: "unpaid",
         });
       });
     } else {
-      unpaidClients.forEach((c) => {
+      unpaidMonthlyClients.forEach((c) => {
         const storedFullName = combineNameAndAddress(c.name, c.address);
         const key = storedFullName.toLowerCase();
         if (seenClientNames.has(key) || existingTargetNames.has(key)) return;
         seenClientNames.add(key);
 
-        const isMonthly = c.serviceType === "Monthly";
-        const newExpected = isMonthly
-          ? c.baseMonthlyRate + c.expectedAmount
-          : c.expectedAmount;
+        const newExpected = c.baseMonthlyRate + c.expectedAmount;
 
         targetPayload.push({
           workspace_id: activeWorkspace.id,
@@ -1695,20 +2433,20 @@ export default function BusinessTrackerApp({
           expected_amount: newExpected,
           amount_paid: 0,
           credit_balance: 0,
-          payment_note: isMonthly
-            ? `Includes R${c.expectedAmount.toLocaleString()} carried over from ${formatMonthLabel(
-                selectedMonth
-              )}`
-            : `Unpaid balance carried over from ${formatMonthLabel(selectedMonth)}`,
-          service_type: c.serviceType,
+          payment_note: `Includes R${c.expectedAmount.toLocaleString()} carried over from ${formatMonthLabel(
+            selectedMonth
+          )}`,
+          service_type: "Monthly",
+          client_status: "Active",
+          adhoc_jobs: [],
           invoice_sent: false,
           reminder_sent: false,
+          receipt_sent: false,
           status: "unpaid",
         });
       });
 
-      paidClients.forEach((c) => {
-        if (c.serviceType !== "Monthly") return;
+      paidMonthlyClients.forEach((c) => {
         const storedFullName = combineNameAndAddress(c.name, c.address);
         const key = storedFullName.toLowerCase();
         if (seenClientNames.has(key) || existingTargetNames.has(key)) return;
@@ -1734,9 +2472,12 @@ export default function BusinessTrackerApp({
                   selectedMonth
                 )}`
               : null,
-          service_type: c.serviceType,
+          service_type: "Monthly",
+          client_status: "Active",
+          adhoc_jobs: [],
           invoice_sent: false,
           reminder_sent: false,
+          receipt_sent: false,
           status: netDue === 0 ? "paid" : "unpaid",
           payment_method: netDue === 0 ? c.paymentMethod || "EFT" : null,
           paid_date: netDue === 0 ? `${targetMonth}-01` : null,
@@ -1793,11 +2534,18 @@ export default function BusinessTrackerApp({
     setEditClientForm({
       name: client.name,
       address: client.address,
-      phone: client.phone === "27" ? "" : formatDisplayPhone(client.phone) || client.phone,
+      phone:
+        client.phone === "27"
+          ? ""
+          : formatDisplayPhone(client.phone) || client.phone,
       email: client.email,
       preferredContact: client.preferredContact,
       expectedAmount: String(client.expectedAmount),
+      amountPaid: String(client.amountPaid || client.expectedAmount),
+      paymentMethod: client.paymentMethod || "EFT",
+      paidDate: client.paidDate || getLocalTodayISO(),
       serviceType: client.serviceType,
+      clientStatus: client.clientStatus,
     });
   };
 
@@ -1816,22 +2564,36 @@ export default function BusinessTrackerApp({
     const newStoredName = combineNameAndAddress(cleanName, cleanAddress);
     const normalizedPhone = normalizeSAPhone(editClientForm.phone) || "27";
     const cleanEmail = editClientForm.email.trim();
-    const parsedAmount =
+    const parsedExpected =
       parseFloat(editClientForm.expectedAmount) >= 0
         ? parseFloat(editClientForm.expectedAmount)
         : editingClient.expectedAmount;
+    const parsedPaid =
+      parseFloat(editClientForm.amountPaid) >= 0
+        ? parseFloat(editClientForm.amountPaid)
+        : editingClient.amountPaid;
+
+    const updatePayload: Record<string, unknown> = {
+      name: newStoredName,
+      phone: normalizedPhone,
+      email: cleanEmail,
+      preferred_contact: editClientForm.preferredContact,
+      expected_amount: parsedExpected,
+      base_monthly_rate:
+        editClientForm.serviceType === "Monthly" ? parsedExpected : 0,
+      service_type: editClientForm.serviceType,
+      client_status: editClientForm.clientStatus,
+    };
+
+    if (editingClient.status === "paid" && editingClient.serviceType === "Monthly") {
+      updatePayload.amount_paid = parsedPaid;
+      updatePayload.payment_method = editClientForm.paymentMethod;
+      updatePayload.paid_date = editClientForm.paidDate || editingClient.paidDate;
+    }
 
     const { error } = await supabase
       .from("clients")
-      .update({
-        name: newStoredName,
-        phone: normalizedPhone,
-        email: cleanEmail,
-        preferred_contact: editClientForm.preferredContact,
-        expected_amount: parsedAmount,
-        base_monthly_rate: parsedAmount,
-        service_type: editClientForm.serviceType,
-      })
+      .update(updatePayload)
       .eq("id", editingClient.id);
 
     if (error) {
@@ -1840,7 +2602,6 @@ export default function BusinessTrackerApp({
       return;
     }
 
-    // Optionally sync contact & rate details across all other months for this same client
     if (applyClientEditToAllMonths && activeWorkspaceId) {
       await supabase
         .from("clients")
@@ -1849,8 +2610,10 @@ export default function BusinessTrackerApp({
           phone: normalizedPhone,
           email: cleanEmail,
           preferred_contact: editClientForm.preferredContact,
-          base_monthly_rate: parsedAmount,
+          base_monthly_rate:
+            editClientForm.serviceType === "Monthly" ? parsedExpected : 0,
           service_type: editClientForm.serviceType,
+          client_status: editClientForm.clientStatus,
         })
         .eq("workspace_id", activeWorkspaceId)
         .eq("name", oldStoredName)
@@ -1862,7 +2625,7 @@ export default function BusinessTrackerApp({
     setEditingClient(null);
   };
 
-  // Payment Modal
+  // Payment Modal (for Monthly Contracts)
   const openPaymentModal = (client: Client) => {
     setPayingClient(client);
     setActualPaidInput(String(client.expectedAmount));
@@ -1879,7 +2642,9 @@ export default function BusinessTrackerApp({
     setSaving(true);
     const remaining = payingClient.expectedAmount - paidNow;
     const extraCredit =
-      paidNow > payingClient.expectedAmount ? paidNow - payingClient.expectedAmount : 0;
+      paidNow > payingClient.expectedAmount
+        ? paidNow - payingClient.expectedAmount
+        : 0;
 
     const noteSummary =
       paymentNoteInput.trim() ||
@@ -1903,8 +2668,11 @@ export default function BusinessTrackerApp({
         credit_balance: 0,
         payment_note: noteSummary,
         service_type: payingClient.serviceType,
+        client_status: "Active",
+        adhoc_jobs: [],
         invoice_sent: payingClient.invoiceSent,
         reminder_sent: payingClient.reminderSent,
+        receipt_sent: false,
         status: "paid",
         payment_method: paymentMethod,
         paid_date: paymentDate,
@@ -1927,6 +2695,7 @@ export default function BusinessTrackerApp({
           status: "paid",
           payment_method: paymentMethod,
           paid_date: paymentDate,
+          receipt_sent: false,
         })
         .eq("id", payingClient.id);
     }
@@ -1938,12 +2707,17 @@ export default function BusinessTrackerApp({
 
   const toggleClientFlag = async (
     id: string,
-    field: "invoiceSent" | "reminderSent"
+    field: "invoiceSent" | "reminderSent" | "receiptSent"
   ) => {
     const target = clients.find((c) => c.id === id);
     if (!target) return;
     const nextVal = !target[field];
-    const dbCol = field === "invoiceSent" ? "invoice_sent" : "reminder_sent";
+    const dbCol =
+      field === "invoiceSent"
+        ? "invoice_sent"
+        : field === "reminderSent"
+        ? "reminder_sent"
+        : "receipt_sent";
 
     setClients((prev) =>
       prev.map((c) => (c.id === id ? { ...c, [field]: nextVal } : c))
@@ -1955,7 +2729,14 @@ export default function BusinessTrackerApp({
       .eq("id", id);
   };
 
-  const openWhatsApp = async (client: Client, type: "reminder" | "receipt") => {
+  // Send WhatsApp Reminder or Receipt (uses editable template + optional _italics_ + marks Receipt Sent ✓)
+  const openWhatsApp = async (
+    client: Client,
+    type: "reminder" | "receipt",
+    overrideAmount?: number,
+    overrideMethod?: PaymentMethod,
+    overrideDate?: string
+  ) => {
     const cleanPhone = client.phone.replace(/\D/g, "");
     const wsName = activeWorkspace?.name || "Our Team";
     const key = combineNameAndAddress(client.name, client.address).toLowerCase();
@@ -1966,16 +2747,32 @@ export default function BusinessTrackerApp({
             arrears.unpaidPriorMonths.length > 1 ? "s" : ""
           })`
         : "";
-    const addressLabel = client.address ? ` (${client.address})` : "";
 
-    const message =
+    const rawTemplate =
       type === "reminder"
-        ? `Hi ${client.name}${addressLabel}, friendly reminder from ${wsName} regarding your balance of R${client.expectedAmount} for ${formatMonthLabel(
-            selectedMonth
-          )}${arrearsNote}. Please send proof of payment once settled. Thank you!`
-        : `Hi ${client.name}${addressLabel}, thank you! We confirm receipt of your R${client.amountPaid} payment via ${client.paymentMethod} on ${formatDisplayDate(
-            client.paidDate
-          )} for ${wsName}.`;
+        ? activeWorkspace?.waReminderTemplate || DEFAULT_WA_REMINDER
+        : activeWorkspace?.waReceiptTemplate || DEFAULT_WA_RECEIPT;
+
+    const rendered = renderMessageTemplate(rawTemplate, {
+      name: client.name,
+      address: client.address,
+      amount:
+        overrideAmount !== undefined
+          ? overrideAmount
+          : type === "reminder"
+          ? client.expectedAmount
+          : client.amountPaid,
+      month: formatMonthLabel(selectedMonth),
+      arrears: arrearsNote,
+      method: overrideMethod || client.paymentMethod || "EFT",
+      date: formatDisplayDate(overrideDate || client.paidDate || getLocalTodayISO()),
+      company: wsName,
+    });
+
+    const finalMessage = formatWhatsAppItalic(
+      rendered,
+      activeWorkspace?.waItalic ?? true
+    );
 
     if (type === "reminder") {
       setClients((prev) =>
@@ -1985,15 +2782,30 @@ export default function BusinessTrackerApp({
         .from("clients")
         .update({ reminder_sent: true })
         .eq("id", client.id);
+    } else {
+      setClients((prev) =>
+        prev.map((c) => (c.id === client.id ? { ...c, receiptSent: true } : c))
+      );
+      await supabase
+        .from("clients")
+        .update({ receipt_sent: true })
+        .eq("id", client.id);
     }
 
     window.open(
-      `https://wa.me/${cleanPhone}?text=${encodeURIComponent(message)}`,
+      `https://wa.me/${cleanPhone}?text=${encodeURIComponent(finalMessage)}`,
       "_blank"
     );
   };
 
-  const openEmail = async (client: Client, type: "reminder" | "receipt") => {
+  // Send Email Reminder or Receipt (uses editable template + marks Receipt Sent ✓)
+  const openEmail = async (
+    client: Client,
+    type: "reminder" | "receipt",
+    overrideAmount?: number,
+    overrideMethod?: PaymentMethod,
+    overrideDate?: string
+  ) => {
     const wsName = activeWorkspace?.name || "Our Team";
     const key = combineNameAndAddress(client.name, client.address).toLowerCase();
     const arrears = clientArrearsMap.get(key);
@@ -2003,20 +2815,32 @@ export default function BusinessTrackerApp({
             arrears.unpaidPriorMonths.length > 1 ? "s" : ""
           })`
         : "";
-    const addressLabel = client.address ? ` (${client.address})` : "";
+
+    const rawTemplate =
+      type === "reminder"
+        ? activeWorkspace?.emailReminderTemplate || DEFAULT_EMAIL_REMINDER
+        : activeWorkspace?.emailReceiptTemplate || DEFAULT_EMAIL_RECEIPT;
 
     const subject =
       type === "reminder"
         ? `Payment Reminder (${formatMonthLabel(selectedMonth)}) - ${wsName}`
-        : `Payment Receipt - ${wsName}`;
-    const body =
-      type === "reminder"
-        ? `Hi ${client.name}${addressLabel},\n\nThis is a friendly reminder regarding your outstanding amount of R${client.expectedAmount} for ${formatMonthLabel(
-            selectedMonth
-          )}${arrearsNote} with ${wsName}.\n\nKind regards,\n${wsName}`
-        : `Hi ${client.name}${addressLabel},\n\nThank you for your payment of R${client.amountPaid} received via ${client.paymentMethod} on ${formatDisplayDate(
-            client.paidDate
-          )}.\n\nKind regards,\n${wsName}`;
+        : `Payment Receipt (${formatMonthLabel(selectedMonth)}) - ${wsName}`;
+
+    const body = renderMessageTemplate(rawTemplate, {
+      name: client.name,
+      address: client.address,
+      amount:
+        overrideAmount !== undefined
+          ? overrideAmount
+          : type === "reminder"
+          ? client.expectedAmount
+          : client.amountPaid,
+      month: formatMonthLabel(selectedMonth),
+      arrears: arrearsNote,
+      method: overrideMethod || client.paymentMethod || "EFT",
+      date: formatDisplayDate(overrideDate || client.paidDate || getLocalTodayISO()),
+      company: wsName,
+    });
 
     if (type === "reminder") {
       setClients((prev) =>
@@ -2026,6 +2850,14 @@ export default function BusinessTrackerApp({
         .from("clients")
         .update({ reminder_sent: true })
         .eq("id", client.id);
+    } else {
+      setClients((prev) =>
+        prev.map((c) => (c.id === client.id ? { ...c, receiptSent: true } : c))
+      );
+      await supabase
+        .from("clients")
+        .update({ receipt_sent: true })
+        .eq("id", client.id);
     }
 
     window.location.href = `mailto:${client.email}?subject=${encodeURIComponent(
@@ -2033,13 +2865,14 @@ export default function BusinessTrackerApp({
     )}&body=${encodeURIComponent(body)}`;
   };
 
-  // Staff Payroll Actions (Fortnightly & Month-End + One-Go Modal)
+  // Staff Payroll Actions
   const openAddStaffModal = () => {
     setEditingStaff(null);
     setStaffForm({
       name: "",
       role: "Field Crew",
       payCycle: "Fortnightly",
+      paymentMethod: "EFT",
       defaultWage: "",
     });
     setShowStaffModal(true);
@@ -2051,6 +2884,7 @@ export default function BusinessTrackerApp({
       name: staff.name,
       role: staff.role,
       payCycle: staff.payCycle,
+      paymentMethod: staff.paymentMethod,
       defaultWage: String(staff.defaultWage),
     });
     setShowStaffModal(true);
@@ -2071,9 +2905,34 @@ export default function BusinessTrackerApp({
           name: staffForm.name.trim(),
           role: staffForm.role.trim() || "Field Crew",
           pay_cycle: staffForm.payCycle,
+          payment_method: staffForm.paymentMethod,
           default_wage: wage,
         })
         .eq("id", editingStaff.id);
+
+      if (!error && editingStaff.paidThisCycle) {
+        const labelPrefix =
+          staffForm.payCycle === "Month-End"
+            ? "Month-End Salary"
+            : "Fortnightly Wage";
+        const categoryName =
+          staffForm.payCycle === "Month-End"
+            ? "Month-End Salaries"
+            : "Fortnightly Wages";
+
+        await supabase
+          .from("expenses")
+          .update({
+            title: `${labelPrefix} - ${staffForm.name.trim()}`,
+            category: categoryName,
+            payment_method: staffForm.paymentMethod,
+            staff_name: staffForm.name.trim(),
+            amount: wage,
+          })
+          .eq("workspace_id", activeWorkspaceId)
+          .eq("staff_id", editingStaff.id)
+          .eq("billing_month", selectedMonth);
+      }
 
       setSaving(false);
       if (error) {
@@ -2086,6 +2945,7 @@ export default function BusinessTrackerApp({
         name: staffForm.name.trim(),
         role: staffForm.role.trim() || "Field Crew",
         pay_cycle: staffForm.payCycle,
+        payment_method: staffForm.paymentMethod,
         default_wage: wage,
         paid_this_cycle: false,
       });
@@ -2100,6 +2960,29 @@ export default function BusinessTrackerApp({
     await fetchWorkspaceRecords(activeWorkspaceId);
     setShowStaffModal(false);
     setEditingStaff(null);
+  };
+
+  const handleUpdateStaffPaymentMethod = async (
+    staff: StaffMember,
+    newMethod: PaymentMethod
+  ) => {
+    setStaffList((prev) =>
+      prev.map((s) => (s.id === staff.id ? { ...s, paymentMethod: newMethod } : s))
+    );
+    await supabase
+      .from("staff_members")
+      .update({ payment_method: newMethod })
+      .eq("id", staff.id);
+
+    if (staff.paidThisCycle) {
+      await supabase
+        .from("expenses")
+        .update({ payment_method: newMethod })
+        .eq("workspace_id", activeWorkspaceId)
+        .eq("staff_id", staff.id)
+        .eq("billing_month", selectedMonth);
+      await fetchWorkspaceRecords(activeWorkspaceId);
+    }
   };
 
   const handleDeleteStaffMember = async (staff: StaffMember) => {
@@ -2126,6 +3009,7 @@ export default function BusinessTrackerApp({
         billing_month: selectedMonth,
         title: `${labelPrefix} - ${staff.name}`,
         category: categoryName,
+        payment_method: staff.paymentMethod,
         staff_id: staff.id,
         staff_name: staff.name,
         amount: staff.defaultWage,
@@ -2174,6 +3058,7 @@ export default function BusinessTrackerApp({
     setNewExpenseForm({
       title: "",
       category: "Fuel & Equipment",
+      paymentMethod: "EFT",
       staffName: "",
       amount: "",
       date: getLocalTodayISO(),
@@ -2187,6 +3072,7 @@ export default function BusinessTrackerApp({
     setNewExpenseForm({
       title: exp.title,
       category: exp.category,
+      paymentMethod: exp.paymentMethod,
       staffName: exp.staffName || "",
       amount: String(exp.amount),
       date: exp.date || getLocalTodayISO(),
@@ -2215,10 +3101,33 @@ export default function BusinessTrackerApp({
 
   const handleAddClient = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newClientForm.name || !newClientForm.expectedAmount || !activeWorkspaceId)
+    if (!newClientForm.name || !activeWorkspaceId) return;
+    if (newClientForm.serviceType === "Monthly" && !newClientForm.expectedAmount) {
       return;
+    }
     setSaving(true);
-    const amt = parseFloat(newClientForm.expectedAmount);
+    const amt = parseFloat(newClientForm.expectedAmount || "0") || 0;
+    const isAdHoc = newClientForm.serviceType === "Ad-Hoc";
+    const isFirstPaid = isAdHoc && newClientForm.firstJobStatus === "Paid";
+
+    const initialJobs: AdHocJobEntry[] =
+      isAdHoc && amt > 0
+        ? [
+            {
+              id: `job-${Date.now()}`,
+              jobDate: newClientForm.firstJobDate || getLocalTodayISO(),
+              description:
+                newClientForm.firstJobDescription.trim() || "Once-Off Service",
+              quotedAmount: amt,
+              amountPaid: isFirstPaid ? amt : 0,
+              status: newClientForm.firstJobStatus,
+              paymentMethod: isFirstPaid ? newClientForm.firstJobMethod : undefined,
+              paidDate: isFirstPaid
+                ? newClientForm.firstJobDate || getLocalTodayISO()
+                : undefined,
+            },
+          ]
+        : [];
 
     const { error } = await supabase.from("clients").insert({
       workspace_id: activeWorkspaceId,
@@ -2227,14 +3136,19 @@ export default function BusinessTrackerApp({
       phone: normalizeSAPhone(newClientForm.phone) || "27",
       email: newClientForm.email.trim(),
       preferred_contact: newClientForm.preferredContact,
-      base_monthly_rate: amt,
+      base_monthly_rate: isAdHoc ? 0 : amt,
       expected_amount: amt,
-      amount_paid: 0,
+      amount_paid: isFirstPaid ? amt : 0,
       credit_balance: 0,
       service_type: newClientForm.serviceType,
+      client_status: "Active",
+      adhoc_jobs: initialJobs,
       invoice_sent: false,
       reminder_sent: false,
-      status: "unpaid",
+      receipt_sent: false,
+      status: isFirstPaid ? "paid" : "unpaid",
+      payment_method: isFirstPaid ? newClientForm.firstJobMethod : null,
+      paid_date: isFirstPaid ? newClientForm.firstJobDate : null,
     });
 
     setSaving(false);
@@ -2244,6 +3158,7 @@ export default function BusinessTrackerApp({
     }
 
     await fetchWorkspaceRecords(activeWorkspaceId);
+    if (isAdHoc) setClientViewMode("adhoc");
     setNewClientForm({
       name: "",
       address: "",
@@ -2252,6 +3167,10 @@ export default function BusinessTrackerApp({
       preferredContact: "WhatsApp",
       expectedAmount: "",
       serviceType: "Monthly",
+      firstJobDescription: "",
+      firstJobDate: getLocalTodayISO(),
+      firstJobStatus: "Unpaid",
+      firstJobMethod: "EFT",
     });
     setShowAddClientModal(false);
   };
@@ -2278,6 +3197,7 @@ export default function BusinessTrackerApp({
         .update({
           title: newExpenseForm.title.trim(),
           category: newExpenseForm.category,
+          payment_method: newExpenseForm.paymentMethod,
           staff_name: newExpenseForm.staffName.trim() || null,
           amount: parseFloat(newExpenseForm.amount),
           date: newExpenseForm.date,
@@ -2295,6 +3215,7 @@ export default function BusinessTrackerApp({
         billing_month: selectedMonth,
         title: newExpenseForm.title.trim(),
         category: newExpenseForm.category,
+        payment_method: newExpenseForm.paymentMethod,
         staff_name: newExpenseForm.staffName.trim() || null,
         amount: parseFloat(newExpenseForm.amount),
         date: newExpenseForm.date,
@@ -2311,6 +3232,7 @@ export default function BusinessTrackerApp({
     setNewExpenseForm({
       title: "",
       category: "Fuel & Equipment",
+      paymentMethod: "EFT",
       staffName: "",
       amount: "",
       date: getLocalTodayISO(),
@@ -2580,12 +3502,16 @@ export default function BusinessTrackerApp({
       ? routeRoster
       : routeRoster.filter((r) => r.dayOfWeek === timetableDayFilter);
 
+  const duplicateClientIdSet = new Set(duplicateClientIds);
+  const duplicateStaffIdSet = new Set(duplicateStaffIds);
+  const duplicateExpenseIdSet = new Set(duplicateExpenseIds);
+
   return (
     <div className="min-h-screen bg-[#F5F5F7] text-[#1D1D1F] antialiased selection:bg-[#0071E3]/15 pb-28">
       {/* RESPONSIVE TWO-ROW HEADER ON MOBILE, SINGLE-ROW ON DESKTOP */}
       <header className="bg-white/95 backdrop-blur-md border-b border-black/[0.06] sticky top-0 z-30">
         <div className="max-w-5xl mx-auto px-4 sm:px-5 py-2.5 space-y-2 sm:space-y-0 sm:flex sm:items-center sm:justify-between sm:gap-3">
-          {/* Row 1 (Mobile) / Left Group (Desktop): Logo + Company Switcher + Mobile Bell/Account */}
+          {/* Row 1 (Mobile) / Left Group (Desktop) */}
           <div className="flex items-center justify-between gap-2 min-w-0 flex-1">
             <div className="flex items-center gap-2 min-w-0 flex-1">
               <div
@@ -2612,7 +3538,7 @@ export default function BusinessTrackerApp({
               </div>
             </div>
 
-            {/* Mobile-only Bell & Account Pill so Row 1 stays balanced and nothing hides */}
+            {/* Mobile-only Bell & Account Pill */}
             <div className="flex sm:hidden items-center gap-1.5 shrink-0">
               <button
                 type="button"
@@ -2640,7 +3566,7 @@ export default function BusinessTrackerApp({
             </div>
           </div>
 
-          {/* Row 2 (Mobile) / Right Group (Desktop): Month Switcher + Actions + Desktop Bell/Account */}
+          {/* Row 2 (Mobile) / Right Group (Desktop) */}
           <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
             <div className="flex items-center gap-1.5 bg-[#F5F5F7] hover:bg-[#EFEFF2] border border-black/[0.06] rounded-full px-3 py-1.5 transition flex-1 sm:flex-initial justify-center">
               <Calendar className="w-3.5 h-3.5 text-[#6E6E73] shrink-0" />
@@ -2673,12 +3599,24 @@ export default function BusinessTrackerApp({
               </button>
 
               {showActionsMenu && (
-                <div className="absolute right-0 mt-2 w-60 bg-white rounded-2xl border border-black/[0.08] shadow-[0_14px_36px_rgba(0,0,0,0.12)] py-2 z-50">
+                <div className="absolute right-0 mt-2 w-64 bg-white rounded-2xl border border-black/[0.08] shadow-[0_14px_36px_rgba(0,0,0,0.12)] py-2 z-50">
                   <div className="px-3.5 py-1.5">
                     <p className="text-[10px] font-semibold uppercase tracking-wider text-[#86868B]">
-                      Month & Schedule
+                      Month & Messaging
                     </p>
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowActionsMenu(false);
+                      openTemplatesModal();
+                    }}
+                    className="w-full text-left px-3.5 py-2 text-xs font-semibold text-[#0071E3] hover:bg-[#0071E3]/[0.07] flex items-center gap-2.5 transition"
+                  >
+                    <Sparkles className="w-4 h-4 shrink-0" />
+                    Edit WhatsApp & Email Templates
+                  </button>
 
                   <button
                     type="button"
@@ -2813,7 +3751,7 @@ export default function BusinessTrackerApp({
           </div>
         </div>
 
-        {/* SEPARATE PAGE NAVIGATION BAR (DECLUTTERED WORKSPACE) */}
+        {/* SEPARATE PAGE NAVIGATION BAR */}
         <div className="border-t border-black/[0.05] bg-[#FBFBFD]">
           <div className="max-w-5xl mx-auto px-4 sm:px-5 py-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
             <button
@@ -2826,7 +3764,7 @@ export default function BusinessTrackerApp({
               }`}
             >
               <Users className="w-3.5 h-3.5" />
-              Clients & Income ({monthClients.length})
+              Clients & Income ({monthlyContracts.length + adHocClientsList.length})
             </button>
 
             <button
@@ -2882,7 +3820,7 @@ export default function BusinessTrackerApp({
         ) : (
           <>
             {/* ===================================================================== */}
-            {/* PAGE 1: CLIENTS & MONEY RECEIVED (DEDICATED VIEW)                     */}
+            {/* PAGE 1: CLIENTS & MONEY RECEIVED (MONTHLY / AD-HOC / INACTIVE)        */}
             {/* ===================================================================== */}
             {activePage === "clients" && (
               <div className="space-y-5">
@@ -2900,6 +3838,10 @@ export default function BusinessTrackerApp({
                       </div>
                       <p className="text-3xl font-semibold tracking-tight tabular-nums mt-2 text-white">
                         R{financials.totalIncome.toLocaleString()}
+                      </p>
+                      <p className="text-[11px] text-white/65 mt-1 tabular-nums">
+                        Monthly: R{financials.monthlyCollected.toLocaleString()} · Ad-Hoc: R
+                        {financials.adHocCollected.toLocaleString()}
                       </p>
                     </div>
 
@@ -2924,7 +3866,7 @@ export default function BusinessTrackerApp({
                     <div className="bg-white p-5 rounded-3xl border border-black/[0.06]">
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-medium text-[#6E6E73]">
-                          Still Unpaid ({unpaidClients.length})
+                          Still Unpaid (Monthly + Ad-Hoc)
                         </span>
                         <span className="w-7 h-7 rounded-full bg-[#FF9500]/12 text-[#C93400] flex items-center justify-center">
                           <Clock className="w-4 h-4" />
@@ -2934,7 +3876,7 @@ export default function BusinessTrackerApp({
                         R{financials.pendingIncome.toLocaleString()}
                       </p>
                       <p className="text-[11px] text-[#86868B] mt-2">
-                        {unInvoicedCount} client(s) still need invoices sent
+                        {unInvoicedCount} monthly client(s) still need invoices sent
                       </p>
                     </div>
 
@@ -2958,73 +3900,59 @@ export default function BusinessTrackerApp({
                   </div>
                 </section>
 
-                {/* Unpaid / Paid Sub-Tabs + Client Actions */}
+                {/* PRIMARY CLIENT VIEW SWITCHER: Monthly Contracts | Ad-Hoc Jobs | Inactive / Past */}
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="inline-flex p-1 rounded-full bg-[#E8E8ED] border border-black/[0.04]">
                     <button
-                      onClick={() => setClientTab("unpaid")}
-                      className={`px-4 py-1.5 rounded-full text-xs font-semibold transition flex items-center gap-1.5 ${
-                        clientTab === "unpaid"
-                          ? "bg-white text-[#1D1D1F] shadow-sm"
+                      type="button"
+                      onClick={() => setClientViewMode("monthly")}
+                      className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition flex items-center gap-1.5 ${
+                        clientViewMode === "monthly"
+                          ? "bg-[#1D1D1F] text-white shadow-sm"
                           : "text-[#6E6E73] hover:text-[#1D1D1F]"
                       }`}
                     >
-                      <Clock className="w-3.5 h-3.5" />
-                      Unpaid (
-                      {clientSearchQuery.trim()
-                        ? `${displayedUnpaidClients.length}/${unpaidClients.length}`
-                        : unpaidClients.length}
-                      )
+                      <Users className="w-3.5 h-3.5" />
+                      Monthly Contracts ({monthlyContracts.length})
                     </button>
+
                     <button
-                      onClick={() => setClientTab("paid")}
-                      className={`px-4 py-1.5 rounded-full text-xs font-semibold transition flex items-center gap-1.5 ${
-                        clientTab === "paid"
-                          ? "bg-white text-[#1D1D1F] shadow-sm"
+                      type="button"
+                      onClick={() => setClientViewMode("adhoc")}
+                      className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition flex items-center gap-1.5 ${
+                        clientViewMode === "adhoc"
+                          ? "bg-[#1D1D1F] text-white shadow-sm"
                           : "text-[#6E6E73] hover:text-[#1D1D1F]"
                       }`}
                     >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      Money Received / Paid (
-                      {clientSearchQuery.trim()
-                        ? `${displayedPaidClients.length}/${paidClients.length}`
-                        : paidClients.length}
-                      )
+                      <Briefcase className="w-3.5 h-3.5" />
+                      Ad-Hoc Jobs ({adHocClientsList.length})
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setClientViewMode("inactive")}
+                      className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition flex items-center gap-1.5 ${
+                        clientViewMode === "inactive"
+                          ? "bg-[#1D1D1F] text-white shadow-sm"
+                          : "text-[#6E6E73] hover:text-[#1D1D1F]"
+                      }`}
+                    >
+                      <UserX className="w-3.5 h-3.5" />
+                      Inactive / Past ({inactiveClientsList.length})
                     </button>
                   </div>
 
+                  {/* Quick Toolbar: Templates, Import CSV, Snap List, Add Client */}
                   <div className="flex flex-wrap gap-2">
-                    {clientTab === "unpaid" && clientsInArrearsCount > 0 && (
-                      <button
-                        onClick={() => setOnlyArrearsFilter(!onlyArrearsFilter)}
-                        className={`px-3.5 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 border transition ${
-                          onlyArrearsFilter
-                            ? "bg-[#FF3B30] text-white border-[#FF3B30]"
-                            : "bg-[#FFF5F5] border-[#FF3B30]/25 text-[#9B1C1C] hover:bg-[#FFEBEB]"
-                        }`}
-                      >
-                        <AlertTriangle className="w-3.5 h-3.5" />
-                        {onlyArrearsFilter
-                          ? `Showing Arrears (${clientsInArrearsCount})`
-                          : `In Arrears (${clientsInArrearsCount})`}
-                      </button>
-                    )}
-
-                    {clientTab === "unpaid" && (
-                      <button
-                        onClick={() => setOnlyUninvoicedFilter(!onlyUninvoicedFilter)}
-                        className={`px-3.5 py-2 rounded-full text-xs font-medium flex items-center gap-1.5 border transition ${
-                          onlyUninvoicedFilter
-                            ? "bg-[#0071E3] text-white border-[#0071E3]"
-                            : "bg-white border-black/[0.08] text-[#1D1D1F] hover:bg-[#F5F5F7]"
-                        }`}
-                      >
-                        <Filter className="w-3.5 h-3.5" />
-                        {onlyUninvoicedFilter
-                          ? "Un-Invoiced Only"
-                          : "Filter Un-Invoiced"}
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={openTemplatesModal}
+                      className="bg-white border border-black/[0.08] hover:bg-[#F5F5F7] text-[#1D1D1F] px-3.5 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 transition"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-[#0071E3]" />
+                      Templates {activeWorkspace?.waItalic ? "(Italic)" : ""}
+                    </button>
 
                     <button
                       onClick={() => {
@@ -3034,53 +3962,45 @@ export default function BusinessTrackerApp({
                       className="bg-white border border-black/[0.08] hover:bg-[#F5F5F7] text-[#1D1D1F] px-3.5 py-2 rounded-full text-xs font-medium flex items-center gap-1.5 transition"
                     >
                       <FileSpreadsheet className="w-3.5 h-3.5 text-[#2E6F40]" />
-                      Import CSV / Sheet
+                      Import CSV
                     </button>
-
-                    <label className="cursor-pointer bg-white border border-black/[0.08] hover:bg-[#F5F5F7] text-[#1D1D1F] px-3.5 py-2 rounded-full text-xs font-medium flex items-center gap-1.5 transition">
-                      <Camera className="w-3.5 h-3.5 text-[#0071E3]" />
-                      Snap List
-                      <input
-                        type="file"
-                        accept="image/*"
-                        capture="environment"
-                        className="hidden"
-                        onChange={() =>
-                          alert(
-                            "In the next step, this photo will send directly to our AI vision route to auto-extract every client row!"
-                          )
-                        }
-                      />
-                    </label>
 
                     <button
                       onClick={() => {
                         setClientModalMode("manual");
+                        setNewClientForm((prev) => ({
+                          ...prev,
+                          serviceType:
+                            clientViewMode === "adhoc" ? "Ad-Hoc" : "Monthly",
+                        }));
                         setShowAddClientModal(true);
                       }}
                       className="bg-[#1D1D1F] text-white px-4 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 hover:bg-black/85 transition"
                     >
                       <Plus className="w-3.5 h-3.5" />
-                      Add Client
+                      {clientViewMode === "adhoc" ? "Add Ad-Hoc Client" : "Add Client"}
                     </button>
                   </div>
                 </div>
 
-                {/* POP-TO-TOP CLIENT SEARCH BAR (NAME, ADDRESS, PHONE, OR AMOUNT) */}
+                {/* POP-TO-TOP CLIENT SEARCH BAR (searches across Monthly, Ad-Hoc & Inactive) */}
                 <div className="bg-white rounded-2xl p-2 border border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] flex items-center gap-2">
                   <Search className="w-4 h-4 text-[#0071E3] ml-2.5 shrink-0" />
                   <input
                     type="text"
                     value={clientSearchQuery}
                     onChange={(e) => setClientSearchQuery(e.target.value)}
-                    placeholder="Search name, address, phone, or amount (e.g. Craig, 2 Plane, 850) — matches pop to top..."
+                    placeholder="Search name, address, phone, job description, EFT/Cash/eWallet, or amount — matches pop to top..."
                     className="flex-1 bg-transparent text-xs sm:text-sm text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none py-1.5"
                   />
                   {clientSearchQuery.trim() && (
                     <>
                       <span className="text-[11px] font-semibold text-[#0071E3] bg-[#0071E3]/10 px-2.5 py-1 rounded-full shrink-0">
-                        {displayedUnpaidClients.length + displayedPaidClients.length}{" "}
-                        at top
+                        {displayedUnpaidClients.length +
+                          displayedPaidClients.length +
+                          displayedAdHocClients.length +
+                          displayedInactiveClients.length}{" "}
+                        found
                       </span>
                       <button
                         type="button"
@@ -3094,233 +4014,813 @@ export default function BusinessTrackerApp({
                   )}
                 </div>
 
-                {/* Cross-tab search notice if matches exist in the other list */}
+                {/* Cross-view search helper notices */}
                 {clientSearchQuery.trim() &&
-                  clientTab === "unpaid" &&
-                  displayedPaidClients.length > 0 && (
+                  clientViewMode !== "adhoc" &&
+                  displayedAdHocClients.length > 0 && (
                     <div className="bg-[#0071E3]/[0.07] border border-[#0071E3]/20 rounded-2xl px-4 py-2.5 flex items-center justify-between text-xs">
                       <span className="text-[#1D1D1F]">
-                        Also found{" "}
-                        <strong>{displayedPaidClients.length} matching client(s)</strong>{" "}
-                        in Money Received / Paid.
+                        Found{" "}
+                        <strong>{displayedAdHocClients.length} matching client(s)</strong>{" "}
+                        in Ad-Hoc Jobs.
                       </span>
                       <button
                         type="button"
-                        onClick={() => setClientTab("paid")}
+                        onClick={() => setClientViewMode("adhoc")}
                         className="font-semibold text-[#0071E3] hover:underline"
                       >
-                        Switch to Paid →
+                        View Ad-Hoc Jobs →
                       </button>
                     </div>
                   )}
 
                 {clientSearchQuery.trim() &&
-                  clientTab === "paid" &&
-                  displayedUnpaidClients.length > 0 && (
-                    <div className="bg-[#FF9500]/[0.09] border border-[#FF9500]/25 rounded-2xl px-4 py-2.5 flex items-center justify-between text-xs">
+                  clientViewMode !== "inactive" &&
+                  displayedInactiveClients.length > 0 && (
+                    <div className="bg-[#F5F5F7] border border-black/[0.1] rounded-2xl px-4 py-2.5 flex items-center justify-between text-xs">
                       <span className="text-[#1D1D1F]">
-                        Also found{" "}
+                        Found{" "}
                         <strong>
-                          {displayedUnpaidClients.length} matching client(s)
+                          {displayedInactiveClients.length} matching client(s)
                         </strong>{" "}
-                        in Unpaid.
+                        in Inactive / Past.
                       </span>
                       <button
                         type="button"
-                        onClick={() => setClientTab("unpaid")}
-                        className="font-semibold text-[#B25000] hover:underline"
+                        onClick={() => setClientViewMode("inactive")}
+                        className="font-semibold text-[#1D1D1F] hover:underline"
                       >
-                        Switch to Unpaid →
+                        View Inactive / Past →
                       </button>
                     </div>
                   )}
 
-                {/* UNPAID CLIENT LIST */}
-                {clientTab === "unpaid" && (
-                  <div className="space-y-3">
-                    {displayedUnpaidClients.length === 0 ? (
+                {/* ================================================================= */}
+                {/* VIEW 1A: MONTHLY CONTRACTS (UNPAID & PAID + MOVE BACK TO UNPAID)  */}
+                {/* ================================================================= */}
+                {clientViewMode === "monthly" && (
+                  <div className="space-y-4">
+                    {/* Duplicate Monthly Clients Banner */}
+                    {duplicateClientIds.length > 0 && (
+                      <div className="bg-[#FFF5F5] border border-[#FF3B30]/25 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-xs text-[#9B1C1C]">
+                          <CopyX className="w-4 h-4 shrink-0" />
+                          <span>
+                            Found <strong>{duplicateClientIds.length}</strong> duplicate
+                            monthly client entry(s) in {formatMonthLabel(selectedMonth)}.
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={handleRemoveDuplicateClients}
+                          className="px-3.5 py-1.5 rounded-full bg-[#FF3B30] text-white text-xs font-semibold hover:opacity-90 transition"
+                        >
+                          Remove {duplicateClientIds.length} Duplicate(s)
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Unpaid / Paid Sub-Tabs + Filters */}
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="inline-flex p-1 rounded-full bg-[#E8E8ED] border border-black/[0.04]">
+                        <button
+                          onClick={() => setClientTab("unpaid")}
+                          className={`px-4 py-1.5 rounded-full text-xs font-semibold transition flex items-center gap-1.5 ${
+                            clientTab === "unpaid"
+                              ? "bg-white text-[#1D1D1F] shadow-sm"
+                              : "text-[#6E6E73] hover:text-[#1D1D1F]"
+                          }`}
+                        >
+                          <Clock className="w-3.5 h-3.5" />
+                          Unpaid (
+                          {clientSearchQuery.trim()
+                            ? `${displayedUnpaidClients.length}/${unpaidMonthlyClients.length}`
+                            : unpaidMonthlyClients.length}
+                          )
+                        </button>
+                        <button
+                          onClick={() => setClientTab("paid")}
+                          className={`px-4 py-1.5 rounded-full text-xs font-semibold transition flex items-center gap-1.5 ${
+                            clientTab === "paid"
+                              ? "bg-white text-[#1D1D1F] shadow-sm"
+                              : "text-[#6E6E73] hover:text-[#1D1D1F]"
+                          }`}
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Money Received / Paid (
+                          {clientSearchQuery.trim()
+                            ? `${displayedPaidClients.length}/${paidMonthlyClients.length}`
+                            : paidMonthlyClients.length}
+                          )
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        {clientTab === "unpaid" && clientsInArrearsCount > 0 && (
+                          <button
+                            onClick={() => setOnlyArrearsFilter(!onlyArrearsFilter)}
+                            className={`px-3.5 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 border transition ${
+                              onlyArrearsFilter
+                                ? "bg-[#FF3B30] text-white border-[#FF3B30]"
+                                : "bg-[#FFF5F5] border-[#FF3B30]/25 text-[#9B1C1C] hover:bg-[#FFEBEB]"
+                            }`}
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                            {onlyArrearsFilter
+                              ? `Showing Arrears (${clientsInArrearsCount})`
+                              : `In Arrears (${clientsInArrearsCount})`}
+                          </button>
+                        )}
+
+                        {clientTab === "unpaid" && (
+                          <button
+                            onClick={() =>
+                              setOnlyUninvoicedFilter(!onlyUninvoicedFilter)
+                            }
+                            className={`px-3.5 py-2 rounded-full text-xs font-medium flex items-center gap-1.5 border transition ${
+                              onlyUninvoicedFilter
+                                ? "bg-[#0071E3] text-white border-[#0071E3]"
+                                : "bg-white border-black/[0.08] text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                            }`}
+                          >
+                            <Filter className="w-3.5 h-3.5" />
+                            {onlyUninvoicedFilter
+                              ? "Un-Invoiced Only"
+                              : "Filter Un-Invoiced"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* UNPAID MONTHLY CLIENT LIST */}
+                    {clientTab === "unpaid" && (
+                      <div className="space-y-3">
+                        {displayedUnpaidClients.length === 0 ? (
+                          <div className="bg-white rounded-3xl p-10 text-center border border-black/[0.06] text-sm text-[#86868B]">
+                            {clientSearchQuery.trim()
+                              ? `No unpaid monthly clients matching "${clientSearchQuery}".`
+                              : onlyArrearsFilter
+                              ? "No clients with prior arrears or skipped months."
+                              : onlyUninvoicedFilter
+                              ? "All unpaid clients have already received their invoices."
+                              : `No unpaid monthly clients for ${formatMonthLabel(
+                                  selectedMonth
+                                )}.`}
+                          </div>
+                        ) : (
+                          displayedUnpaidClients.map((client) => {
+                            const key = combineNameAndAddress(
+                              client.name,
+                              client.address
+                            ).toLowerCase();
+                            const arrearsInfo = clientArrearsMap.get(key);
+                            const unpaidCount =
+                              arrearsInfo?.unpaidPriorMonths.length || 0;
+                            const skippedCount =
+                              arrearsInfo?.skippedMonths.length || 0;
+                            const displayPhone = formatDisplayPhone(client.phone);
+                            const isSearchMatch = clientSearchQuery.trim().length > 0;
+                            const isDuplicate = duplicateClientIdSet.has(client.id);
+
+                            return (
+                              <div
+                                key={client.id}
+                                className={`bg-white rounded-3xl p-5 border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                                  isDuplicate
+                                    ? "border-[#FF3B30]/40 bg-[#FFF5F5]/40"
+                                    : isSearchMatch
+                                    ? "border-[#0071E3]/40 shadow-[0_4px_16px_rgba(0,113,227,0.08)]"
+                                    : "border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] hover:border-black/[0.12]"
+                                }`}
+                              >
+                                <div>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <h3 className="font-semibold text-base text-[#1D1D1F]">
+                                      {client.name}
+                                    </h3>
+
+                                    {isDuplicate && (
+                                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#FF3B30] text-white">
+                                        Duplicate
+                                      </span>
+                                    )}
+
+                                    {client.address && (
+                                      <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-[#0071E3]/[0.08] text-[#0071E3] flex items-center gap-1">
+                                        <MapPin className="w-3 h-3 shrink-0" />
+                                        {client.address}
+                                      </span>
+                                    )}
+
+                                    {unpaidCount > 0 && (
+                                      <span
+                                        title={`Unpaid in: ${arrearsInfo!.unpaidPriorMonths
+                                          .map(formatMonthLabel)
+                                          .join(", ")}`}
+                                        className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-[#FF3B30]/12 text-[#B91C1C] flex items-center gap-1"
+                                      >
+                                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                                        {unpaidCount}{" "}
+                                        {unpaidCount === 1 ? "month" : "months"} in
+                                        arrears (
+                                        {arrearsInfo!.unpaidPriorMonths
+                                          .map(formatShortMonth)
+                                          .join(", ")}
+                                        )
+                                      </span>
+                                    )}
+
+                                    {skippedCount > 0 && (
+                                      <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-[#FF9500]/15 text-[#B25000]">
+                                        {skippedCount}{" "}
+                                        {skippedCount === 1 ? "month" : "months"}{" "}
+                                        skipped
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-1.5">
+                                    <p className="text-sm font-semibold text-[#1D1D1F] tabular-nums">
+                                      R{client.expectedAmount.toLocaleString()}{" "}
+                                      <span className="font-normal text-[#86868B] text-xs">
+                                        due
+                                      </span>
+                                    </p>
+
+                                    {displayPhone ? (
+                                      <span className="text-xs text-[#6E6E73]">
+                                        · {displayPhone}
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => openEditClientModal(client)}
+                                        className="text-xs font-medium text-[#0071E3] hover:underline"
+                                      >
+                                        + Add phone
+                                      </button>
+                                    )}
+
+                                    {client.email && (
+                                      <span className="text-xs text-[#6E6E73]">
+                                        · {client.email}
+                                      </span>
+                                    )}
+
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditClientModal(client)}
+                                      className="text-[11px] font-semibold text-[#1D1D1F] flex items-center gap-1 bg-[#F5F5F7] hover:bg-[#E8E8ED] px-2.5 py-1 rounded-full transition"
+                                    >
+                                      <Pencil className="w-3 h-3" />
+                                      Edit
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleToggleClientActiveStatus(
+                                          client,
+                                          "Inactive"
+                                        )
+                                      }
+                                      title="Move client to Inactive / Past"
+                                      className="text-[11px] font-semibold text-[#6E6E73] flex items-center gap-1 bg-[#F5F5F7] hover:bg-[#E8E8ED] px-2.5 py-1 rounded-full transition"
+                                    >
+                                      <UserX className="w-3 h-3" />
+                                      Mark Inactive
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteClient(client)}
+                                      title="Delete client entry"
+                                      className="text-[11px] font-semibold text-[#FF3B30] flex items-center gap-1 bg-[#FFF5F5] hover:bg-[#FFEBEB] px-2.5 py-1 rounded-full transition"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                      Delete
+                                    </button>
+                                  </div>
+
+                                  {client.paymentNote && (
+                                    <p className="text-xs text-[#C93400] mt-1 font-medium">
+                                      {client.paymentNote}
+                                    </p>
+                                  )}
+
+                                  <div className="flex flex-wrap items-center gap-2 mt-3">
+                                    <button
+                                      onClick={() =>
+                                        toggleClientFlag(client.id, "invoiceSent")
+                                      }
+                                      className={`text-xs px-3 py-1 rounded-full flex items-center gap-1.5 transition ${
+                                        client.invoiceSent
+                                          ? "bg-[#34C759]/15 text-[#248A3D] font-semibold"
+                                          : "bg-[#F5F5F7] text-[#6E6E73] hover:text-[#1D1D1F]"
+                                      }`}
+                                    >
+                                      <FileText className="w-3.5 h-3.5" />
+                                      {client.invoiceSent
+                                        ? "Invoice Sent ✓"
+                                        : "Invoice Not Sent"}
+                                    </button>
+
+                                    <button
+                                      onClick={() =>
+                                        toggleClientFlag(client.id, "reminderSent")
+                                      }
+                                      className={`text-xs px-3 py-1 rounded-full flex items-center gap-1.5 transition ${
+                                        client.reminderSent
+                                          ? "bg-[#FF9500]/15 text-[#B25000] font-semibold"
+                                          : "bg-[#F5F5F7] text-[#6E6E73] hover:text-[#1D1D1F]"
+                                      }`}
+                                    >
+                                      <Bell className="w-3.5 h-3.5" />
+                                      {client.reminderSent
+                                        ? "Reminder Sent ✓"
+                                        : "No Reminder"}
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {client.phone && client.phone !== "27" && (
+                                    <button
+                                      onClick={() => openWhatsApp(client, "reminder")}
+                                      className="px-3.5 py-2 rounded-full bg-[#34C759]/12 text-[#248A3D] hover:bg-[#34C759]/20 text-xs font-semibold flex items-center gap-1.5 transition"
+                                    >
+                                      <MessageCircle className="w-3.5 h-3.5" />
+                                      WhatsApp
+                                    </button>
+                                  )}
+                                  {client.email && (
+                                    <button
+                                      onClick={() => openEmail(client, "reminder")}
+                                      className="px-3.5 py-2 rounded-full bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED] text-xs font-semibold flex items-center gap-1.5 transition"
+                                    >
+                                      <Mail className="w-3.5 h-3.5" />
+                                      Email
+                                    </button>
+                                  )}
+                                  <button
+                                    onClick={() => openPaymentModal(client)}
+                                    className="px-4 py-2 rounded-full bg-[#2E6F40] text-white hover:opacity-90 text-xs font-semibold transition"
+                                  >
+                                    Mark Paid
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
+
+                    {/* PAID MONTHLY CLIENT LIST (WITH RECEIPT SENT ✓ & MOVE BACK TO UNPAID) */}
+                    {clientTab === "paid" && (
+                      <div className="space-y-3">
+                        {displayedPaidClients.length === 0 ? (
+                          <div className="bg-white rounded-3xl p-10 text-center border border-black/[0.06] text-sm text-[#86868B]">
+                            {clientSearchQuery.trim()
+                              ? `No paid monthly clients matching "${clientSearchQuery}".`
+                              : `No monthly payments recorded yet for ${formatMonthLabel(
+                                  selectedMonth
+                                )}.`}
+                          </div>
+                        ) : (
+                          displayedPaidClients.map((client) => {
+                            const displayPhone = formatDisplayPhone(client.phone);
+                            const isSearchMatch = clientSearchQuery.trim().length > 0;
+                            const isDuplicate = duplicateClientIdSet.has(client.id);
+
+                            return (
+                              <div
+                                key={client.id}
+                                className={`bg-white rounded-3xl p-5 border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                                  isDuplicate
+                                    ? "border-[#FF3B30]/40 bg-[#FFF5F5]/40"
+                                    : isSearchMatch
+                                    ? "border-[#0071E3]/40 shadow-[0_4px_16px_rgba(0,113,227,0.08)]"
+                                    : "border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)]"
+                                }`}
+                              >
+                                <div>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <h3 className="font-semibold text-base text-[#1D1D1F]">
+                                      {client.name}
+                                    </h3>
+                                    {isDuplicate && (
+                                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#FF3B30] text-white">
+                                        Duplicate
+                                      </span>
+                                    )}
+                                    {client.address && (
+                                      <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-[#0071E3]/[0.08] text-[#0071E3] flex items-center gap-1">
+                                        <MapPin className="w-3 h-3 shrink-0" />
+                                        {client.address}
+                                      </span>
+                                    )}
+                                    {client.paymentMethod && (
+                                      <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#34C759]/15 text-[#248A3D] font-semibold">
+                                        {client.paymentMethod}
+                                      </span>
+                                    )}
+                                    {client.creditBalance > 0 ? (
+                                      <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#FF9500]/15 text-[#B25000] font-semibold">
+                                        +R{client.creditBalance} Credit
+                                      </span>
+                                    ) : null}
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-1">
+                                    <p className="text-sm text-[#6E6E73] tabular-nums">
+                                      <span className="font-semibold text-[#1D1D1F]">
+                                        R{client.amountPaid.toLocaleString()}
+                                      </span>{" "}
+                                      (Expected R{client.expectedAmount.toLocaleString()}) ·
+                                      Paid on{" "}
+                                      <span className="font-medium text-[#1D1D1F]">
+                                        {formatDisplayDate(client.paidDate)}
+                                      </span>
+                                    </p>
+
+                                    {displayPhone ? (
+                                      <span className="text-xs text-[#6E6E73]">
+                                        · {displayPhone}
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => openEditClientModal(client)}
+                                        className="text-xs font-medium text-[#0071E3] hover:underline"
+                                      >
+                                        + Add phone
+                                      </button>
+                                    )}
+
+                                    {client.email && (
+                                      <span className="text-xs text-[#6E6E73]">
+                                        · {client.email}
+                                      </span>
+                                    )}
+
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditClientModal(client)}
+                                      className="text-[11px] font-semibold text-[#1D1D1F] flex items-center gap-1 bg-[#F5F5F7] hover:bg-[#E8E8ED] px-2.5 py-1 rounded-full transition"
+                                    >
+                                      <Pencil className="w-3 h-3" />
+                                      Edit
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => handleMoveBackToUnpaid(client)}
+                                      title="Mistakenly marked paid? Move back to Unpaid"
+                                      className="text-[11px] font-semibold text-[#B25000] flex items-center gap-1 bg-[#FF9500]/12 hover:bg-[#FF9500]/20 px-2.5 py-1 rounded-full transition"
+                                    >
+                                      <Undo2 className="w-3 h-3" />
+                                      Move to Unpaid
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteClient(client)}
+                                      title="Delete paid record"
+                                      className="text-[11px] font-semibold text-[#FF3B30] flex items-center gap-1 bg-[#FFF5F5] hover:bg-[#FFEBEB] px-2.5 py-1 rounded-full transition"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                      Delete
+                                    </button>
+                                  </div>
+
+                                  {client.paymentNote && (
+                                    <p className="text-xs text-[#86868B] mt-0.5">
+                                      {client.paymentNote}
+                                    </p>
+                                  )}
+
+                                  {/* Receipt Sent Status Pill */}
+                                  <div className="flex flex-wrap items-center gap-2 mt-3">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        toggleClientFlag(client.id, "receiptSent")
+                                      }
+                                      className={`text-xs px-3 py-1 rounded-full flex items-center gap-1.5 transition ${
+                                        client.receiptSent
+                                          ? "bg-[#34C759]/18 text-[#248A3D] font-semibold"
+                                          : "bg-[#F5F5F7] text-[#6E6E73] hover:text-[#1D1D1F]"
+                                      }`}
+                                    >
+                                      <CheckCircle2 className="w-3.5 h-3.5" />
+                                      {client.receiptSent
+                                        ? "Receipt Sent ✓"
+                                        : "Receipt Not Sent"}
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {client.phone && client.phone !== "27" && (
+                                    <button
+                                      onClick={() => openWhatsApp(client, "receipt")}
+                                      className={`px-3.5 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 transition ${
+                                        client.receiptSent
+                                          ? "bg-[#2E6F40] text-white"
+                                          : "bg-[#34C759]/12 text-[#248A3D] hover:bg-[#34C759]/20"
+                                      }`}
+                                    >
+                                      <MessageCircle className="w-3.5 h-3.5" />
+                                      {client.receiptSent
+                                        ? "WhatsApp Receipt Sent ✓"
+                                        : "WhatsApp Receipt"}
+                                    </button>
+                                  )}
+                                  {client.email && (
+                                    <button
+                                      onClick={() => openEmail(client, "receipt")}
+                                      className={`px-3.5 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 transition ${
+                                        client.receiptSent
+                                          ? "bg-[#1D1D1F] text-white"
+                                          : "bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]"
+                                      }`}
+                                    >
+                                      <Mail className="w-3.5 h-3.5" />
+                                      {client.receiptSent
+                                        ? "Email Receipt Sent ✓"
+                                        : "Email Receipt"}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* ================================================================= */}
+                {/* VIEW 1B: AD-HOC JOBS (MULTI-JOB & MULTI-PAYMENT PER CLIENT)       */}
+                {/* ================================================================= */}
+                {clientViewMode === "adhoc" && (
+                  <div className="space-y-4">
+                    <div className="bg-white rounded-3xl p-4 border border-black/[0.06] flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-semibold text-[#1D1D1F]">
+                          Ad-Hoc &amp; Once-Off Clients (No Monthly Obligation)
+                        </h3>
+                        <p className="text-xs text-[#6E6E73]">
+                          Log multiple jobs or quotes for the same client in{" "}
+                          {formatMonthLabel(selectedMonth)} (e.g., 1 Dec &amp; 8 Dec).
+                          Ad-hoc clients never auto-roll over as monthly retainers.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setClientModalMode("manual");
+                          setNewClientForm((prev) => ({
+                            ...prev,
+                            serviceType: "Ad-Hoc",
+                          }));
+                          setShowAddClientModal(true);
+                        }}
+                        className="px-4 py-2 rounded-full bg-[#2E6F40] text-white text-xs font-semibold flex items-center gap-1.5 hover:opacity-90"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        New Ad-Hoc Client
+                      </button>
+                    </div>
+
+                    {displayedAdHocClients.length === 0 ? (
                       <div className="bg-white rounded-3xl p-10 text-center border border-black/[0.06] text-sm text-[#86868B] space-y-2">
                         <p>
                           {clientSearchQuery.trim()
-                            ? `No unpaid clients matching "${clientSearchQuery}" in ${formatMonthLabel(
+                            ? `No ad-hoc clients matching "${clientSearchQuery}".`
+                            : `No ad-hoc jobs logged for ${formatMonthLabel(
                                 selectedMonth
-                              )}.`
-                            : onlyArrearsFilter
-                            ? "No clients with prior arrears or skipped months."
-                            : onlyUninvoicedFilter
-                            ? "All unpaid clients have already received their invoices."
-                            : `No unpaid clients for ${formatMonthLabel(selectedMonth)}.`}
+                              )} yet.`}
                         </p>
                       </div>
                     ) : (
-                      displayedUnpaidClients.map((client) => {
-                        const key = combineNameAndAddress(
-                          client.name,
-                          client.address
-                        ).toLowerCase();
-                        const arrearsInfo = clientArrearsMap.get(key);
-                        const unpaidCount =
-                          arrearsInfo?.unpaidPriorMonths.length || 0;
-                        const skippedCount =
-                          arrearsInfo?.skippedMonths.length || 0;
+                      displayedAdHocClients.map((client) => {
                         const displayPhone = formatDisplayPhone(client.phone);
-                        const isSearchMatch = clientSearchQuery.trim().length > 0;
+                        const clientAdHocPaid = client.adhocJobs
+                          .filter((j) => j.status === "Paid")
+                          .reduce((s, j) => s + j.amountPaid, 0);
+                        const clientAdHocUnpaid = client.adhocJobs
+                          .filter((j) => j.status === "Unpaid")
+                          .reduce((s, j) => s + j.quotedAmount, 0);
 
                         return (
                           <div
                             key={client.id}
-                            className={`bg-white rounded-3xl p-5 border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
-                              isSearchMatch
-                                ? "border-[#0071E3]/40 shadow-[0_4px_16px_rgba(0,113,227,0.08)]"
-                                : "border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] hover:border-black/[0.12]"
-                            }`}
+                            className="bg-white rounded-3xl p-5 border border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] space-y-4"
                           >
-                            <div>
-                              <div className="flex flex-wrap items-center gap-2">
-                                <h3 className="font-semibold text-base text-[#1D1D1F]">
-                                  {client.name}
-                                </h3>
-
-                                {client.address && (
-                                  <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-[#0071E3]/[0.08] text-[#0071E3] flex items-center gap-1">
-                                    <MapPin className="w-3 h-3 shrink-0" />
-                                    {client.address}
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h3 className="font-semibold text-base text-[#1D1D1F]">
+                                    {client.name}
+                                  </h3>
+                                  {client.address && (
+                                    <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-[#0071E3]/[0.08] text-[#0071E3] flex items-center gap-1">
+                                      <MapPin className="w-3 h-3 shrink-0" />
+                                      {client.address}
+                                    </span>
+                                  )}
+                                  <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-[#34C759]/12 text-[#248A3D]">
+                                    Paid: R{clientAdHocPaid.toLocaleString()}
                                   </span>
-                                )}
+                                  {clientAdHocUnpaid > 0 && (
+                                    <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-[#FF9500]/15 text-[#B25000]">
+                                      Unpaid: R{clientAdHocUnpaid.toLocaleString()}
+                                    </span>
+                                  )}
+                                </div>
 
-                                <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#F5F5F7] text-[#6E6E73]">
-                                  {client.serviceType}
-                                </span>
-
-                                {unpaidCount > 0 && (
-                                  <span
-                                    title={`Unpaid in: ${arrearsInfo!.unpaidPriorMonths
-                                      .map(formatMonthLabel)
-                                      .join(", ")}`}
-                                    className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-[#FF3B30]/12 text-[#B91C1C] flex items-center gap-1"
-                                  >
-                                    <AlertTriangle className="w-3 h-3 shrink-0" />
-                                    {unpaidCount}{" "}
-                                    {unpaidCount === 1 ? "month" : "months"} in arrears (
-                                    {arrearsInfo!.unpaidPriorMonths
-                                      .map(formatShortMonth)
-                                      .join(", ")}
-                                    )
-                                  </span>
-                                )}
-
-                                {skippedCount > 0 && (
-                                  <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-[#FF9500]/15 text-[#B25000]">
-                                    {skippedCount}{" "}
-                                    {skippedCount === 1 ? "month" : "months"} skipped
-                                  </span>
-                                )}
-                              </div>
-
-                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5">
-                                <p className="text-sm font-semibold text-[#1D1D1F] tabular-nums">
-                                  R{client.expectedAmount.toLocaleString()}{" "}
-                                  <span className="font-normal text-[#86868B] text-xs">
-                                    due
-                                  </span>
-                                </p>
-
-                                {displayPhone ? (
-                                  <span className="text-xs text-[#6E6E73]">
-                                    · {displayPhone}
-                                  </span>
-                                ) : (
+                                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-1.5 text-xs text-[#6E6E73]">
+                                  {displayPhone && <span>{displayPhone}</span>}
+                                  {client.email && <span>· {client.email}</span>}
                                   <button
                                     type="button"
                                     onClick={() => openEditClientModal(client)}
-                                    className="text-xs font-medium text-[#0071E3] hover:underline"
+                                    className="text-[11px] font-semibold text-[#1D1D1F] flex items-center gap-1 bg-[#F5F5F7] hover:bg-[#E8E8ED] px-2.5 py-1 rounded-full transition"
                                   >
-                                    + Add phone
+                                    <Pencil className="w-3 h-3" />
+                                    Edit
                                   </button>
-                                )}
-
-                                {client.email && (
-                                  <span className="text-xs text-[#6E6E73]">
-                                    · {client.email}
-                                  </span>
-                                )}
-
-                                <button
-                                  type="button"
-                                  onClick={() => openEditClientModal(client)}
-                                  className="text-[11px] font-semibold text-[#1D1D1F] flex items-center gap-1 bg-[#F5F5F7] hover:bg-[#E8E8ED] px-2.5 py-1 rounded-full transition"
-                                >
-                                  <Pencil className="w-3 h-3" />
-                                  Edit Client
-                                </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleToggleClientActiveStatus(
+                                        client,
+                                        "Inactive"
+                                      )
+                                    }
+                                    className="text-[11px] font-semibold text-[#6E6E73] flex items-center gap-1 bg-[#F5F5F7] hover:bg-[#E8E8ED] px-2.5 py-1 rounded-full transition"
+                                  >
+                                    <UserX className="w-3 h-3" />
+                                    Mark Inactive / Past
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteClient(client)}
+                                    className="text-[11px] font-semibold text-[#FF3B30] flex items-center gap-1 bg-[#FFF5F5] hover:bg-[#FFEBEB] px-2.5 py-1 rounded-full transition"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    Delete
+                                  </button>
+                                </div>
                               </div>
 
-                              {client.paymentNote && (
-                                <p className="text-xs text-[#C93400] mt-1 font-medium">
-                                  {client.paymentNote}
-                                </p>
-                              )}
-
-                              <div className="flex flex-wrap items-center gap-2 mt-3">
-                                <button
-                                  onClick={() =>
-                                    toggleClientFlag(client.id, "invoiceSent")
-                                  }
-                                  className={`text-xs px-3 py-1 rounded-full flex items-center gap-1.5 transition ${
-                                    client.invoiceSent
-                                      ? "bg-[#34C759]/15 text-[#248A3D] font-semibold"
-                                      : "bg-[#F5F5F7] text-[#6E6E73] hover:text-[#1D1D1F]"
-                                  }`}
-                                >
-                                  <FileText className="w-3.5 h-3.5" />
-                                  {client.invoiceSent
-                                    ? "Invoice Sent ✓"
-                                    : "Invoice Not Sent"}
-                                </button>
-
-                                <button
-                                  onClick={() =>
-                                    toggleClientFlag(client.id, "reminderSent")
-                                  }
-                                  className={`text-xs px-3 py-1 rounded-full flex items-center gap-1.5 transition ${
-                                    client.reminderSent
-                                      ? "bg-[#FF9500]/15 text-[#B25000] font-semibold"
-                                      : "bg-[#F5F5F7] text-[#6E6E73] hover:text-[#1D1D1F]"
-                                  }`}
-                                >
-                                  <Bell className="w-3.5 h-3.5" />
-                                  {client.reminderSent
-                                    ? "Reminder Sent ✓"
-                                    : "No Reminder"}
-                                </button>
-                              </div>
+                              <button
+                                type="button"
+                                onClick={() => openAddAdHocJobModal(client)}
+                                className="px-3.5 py-2 rounded-full bg-[#1D1D1F] text-white text-xs font-semibold flex items-center gap-1.5 hover:bg-black/85 transition"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                                Add Job / Payment
+                              </button>
                             </div>
 
-                            <div className="flex flex-wrap items-center gap-2">
-                              {client.phone && client.phone !== "27" && (
-                                <button
-                                  onClick={() => openWhatsApp(client, "reminder")}
-                                  className="px-3.5 py-2 rounded-full bg-[#34C759]/12 text-[#248A3D] hover:bg-[#34C759]/20 text-xs font-semibold flex items-center gap-1.5 transition"
-                                >
-                                  <MessageCircle className="w-3.5 h-3.5" />
-                                  WhatsApp
-                                </button>
+                            {/* Individual Jobs & Payments List */}
+                            <div className="space-y-2">
+                              {client.adhocJobs.length === 0 ? (
+                                <p className="text-xs text-[#86868B] bg-[#F5F5F7] rounded-2xl p-3">
+                                  No individual jobs logged yet — click{" "}
+                                  <strong>+ Add Job / Payment</strong> to add their
+                                  first quote or payment.
+                                </p>
+                              ) : (
+                                client.adhocJobs.map((job) => (
+                                  <div
+                                    key={job.id}
+                                    className={`p-3.5 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                                      job.status === "Paid"
+                                        ? "bg-[#34C759]/[0.05] border-[#34C759]/25"
+                                        : job.status === "Unpaid"
+                                        ? "bg-[#FF9500]/[0.06] border-[#FF9500]/25"
+                                        : "bg-[#F5F5F7]/70 border-black/[0.06]"
+                                    }`}
+                                  >
+                                    <div>
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="text-xs font-semibold text-[#1D1D1F]">
+                                          {job.description}
+                                        </span>
+                                        <span className="text-[11px] text-[#6E6E73]">
+                                          · {formatDisplayDate(job.jobDate)}
+                                        </span>
+                                        <span
+                                          className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                                            job.status === "Paid"
+                                              ? "bg-[#34C759]/18 text-[#248A3D]"
+                                              : job.status === "Unpaid"
+                                              ? "bg-[#FF9500]/18 text-[#B25000]"
+                                              : "bg-white text-[#6E6E73] border border-black/[0.08]"
+                                          }`}
+                                        >
+                                          {job.status}
+                                          {job.status === "Paid" && job.paymentMethod
+                                            ? ` (${job.paymentMethod})`
+                                            : ""}
+                                        </span>
+                                      </div>
+                                      <p className="text-xs font-semibold text-[#1D1D1F] tabular-nums mt-0.5">
+                                        R{job.quotedAmount.toLocaleString()}
+                                      </p>
+                                    </div>
+
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {job.status !== "Paid" ? (
+                                        <>
+                                          {PAYMENT_METHODS.map((m) => (
+                                            <button
+                                              key={m}
+                                              type="button"
+                                              onClick={() =>
+                                                handleToggleAdHocJobPaidStatus(
+                                                  client,
+                                                  job.id,
+                                                  "Paid",
+                                                  m
+                                                )
+                                              }
+                                              className="px-2.5 py-1 rounded-full bg-[#2E6F40] text-white text-[11px] font-semibold hover:opacity-90"
+                                            >
+                                              Paid ({m})
+                                            </button>
+                                          ))}
+                                          {client.phone && client.phone !== "27" && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                openWhatsApp(
+                                                  client,
+                                                  "reminder",
+                                                  job.quotedAmount
+                                                )
+                                              }
+                                              className="px-2.5 py-1 rounded-full bg-[#34C759]/15 text-[#248A3D] text-[11px] font-semibold"
+                                            >
+                                              WA Remind
+                                            </button>
+                                          )}
+                                        </>
+                                      ) : (
+                                        <>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleToggleAdHocJobPaidStatus(
+                                                client,
+                                                job.id,
+                                                "Unpaid"
+                                              )
+                                            }
+                                            className="px-2.5 py-1 rounded-full bg-[#FF9500]/15 text-[#B25000] text-[11px] font-semibold flex items-center gap-1"
+                                          >
+                                            <Undo2 className="w-3 h-3" />
+                                            Move to Unpaid
+                                          </button>
+                                          {client.phone && client.phone !== "27" && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                openWhatsApp(
+                                                  client,
+                                                  "receipt",
+                                                  job.amountPaid,
+                                                  job.paymentMethod,
+                                                  job.paidDate
+                                                )
+                                              }
+                                              className="px-2.5 py-1 rounded-full bg-[#34C759]/15 text-[#248A3D] text-[11px] font-semibold"
+                                            >
+                                              WA Receipt
+                                            </button>
+                                          )}
+                                        </>
+                                      )}
+
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleDeleteAdHocJob(client, job.id)
+                                        }
+                                        className="p-1.5 rounded-full text-[#86868B] hover:text-[#FF3B30] hover:bg-white"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                ))
                               )}
-                              {client.email && (
-                                <button
-                                  onClick={() => openEmail(client, "reminder")}
-                                  className="px-3.5 py-2 rounded-full bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED] text-xs font-semibold flex items-center gap-1.5 transition"
-                                >
-                                  <Mail className="w-3.5 h-3.5" />
-                                  Email
-                                </button>
-                              )}
-                              <button
-                                onClick={() => openPaymentModal(client)}
-                                className="px-4 py-2 rounded-full bg-[#2E6F40] text-white hover:opacity-90 text-xs font-semibold transition"
-                              >
-                                Mark Paid
-                              </button>
                             </div>
                           </div>
                         );
@@ -3329,128 +4829,83 @@ export default function BusinessTrackerApp({
                   </div>
                 )}
 
-                {/* PAID CLIENT LIST */}
-                {clientTab === "paid" && (
-                  <div className="space-y-3">
-                    {displayedPaidClients.length === 0 ? (
+                {/* ================================================================= */}
+                {/* VIEW 1C: INACTIVE / PAST CLIENTS (DORMANT 6+ MONTHS, SEARCHABLE)  */}
+                {/* ================================================================= */}
+                {clientViewMode === "inactive" && (
+                  <div className="space-y-4">
+                    <div className="bg-white rounded-3xl p-4 border border-black/[0.06]">
+                      <h3 className="text-sm font-semibold text-[#1D1D1F]">
+                        Inactive / Past Clients ({inactiveClientsList.length})
+                      </h3>
+                      <p className="text-xs text-[#6E6E73] mt-0.5">
+                        Dormant ad-hoc or former clients stay stored here without
+                        cluttering your active list or inflating monthly totals. Tap{" "}
+                        <strong>Reactivate</strong> anytime they book again.
+                      </p>
+                    </div>
+
+                    {displayedInactiveClients.length === 0 ? (
                       <div className="bg-white rounded-3xl p-10 text-center border border-black/[0.06] text-sm text-[#86868B]">
                         {clientSearchQuery.trim()
-                          ? `No paid clients matching "${clientSearchQuery}" in ${formatMonthLabel(
-                              selectedMonth
-                            )}.`
-                          : `No payments recorded yet for ${formatMonthLabel(
-                              selectedMonth
-                            )}.`}
+                          ? `No inactive clients matching "${clientSearchQuery}".`
+                          : "No inactive or past clients marked yet."}
                       </div>
                     ) : (
-                      displayedPaidClients.map((client) => {
-                        const displayPhone = formatDisplayPhone(client.phone);
-                        const isSearchMatch = clientSearchQuery.trim().length > 0;
+                      <div className="space-y-3">
+                        {displayedInactiveClients.map((client) => {
+                          const displayPhone = formatDisplayPhone(client.phone);
+                          return (
+                            <div
+                              key={client.id}
+                              className="bg-white rounded-3xl p-5 border border-black/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                            >
+                              <div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h3 className="font-semibold text-base text-[#1D1D1F]">
+                                    {client.name}
+                                  </h3>
+                                  {client.address && (
+                                    <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-[#0071E3]/[0.08] text-[#0071E3] flex items-center gap-1">
+                                      <MapPin className="w-3 h-3 shrink-0" />
+                                      {client.address}
+                                    </span>
+                                  )}
+                                  <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#F5F5F7] text-[#6E6E73]">
+                                    {client.serviceType} · Last active{" "}
+                                    {formatMonthLabel(client.billingMonth)}
+                                  </span>
+                                </div>
 
-                        return (
-                          <div
-                            key={client.id}
-                            className={`bg-white rounded-3xl p-5 border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
-                              isSearchMatch
-                                ? "border-[#0071E3]/40 shadow-[0_4px_16px_rgba(0,113,227,0.08)]"
-                                : "border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)]"
-                            }`}
-                          >
-                            <div>
-                              <div className="flex flex-wrap items-center gap-2">
-                                <h3 className="font-semibold text-base text-[#1D1D1F]">
-                                  {client.name}
-                                </h3>
-                                {client.address && (
-                                  <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-[#0071E3]/[0.08] text-[#0071E3] flex items-center gap-1">
-                                    <MapPin className="w-3 h-3 shrink-0" />
-                                    {client.address}
-                                  </span>
-                                )}
-                                {client.paymentMethod && (
-                                  <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#34C759]/15 text-[#248A3D] font-semibold">
-                                    {client.paymentMethod}
-                                  </span>
-                                )}
-                                {client.creditBalance > 0 ? (
-                                  <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#FF9500]/15 text-[#B25000] font-semibold">
-                                    +R{client.creditBalance} Credit
-                                  </span>
-                                ) : null}
+                                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5 text-xs text-[#6E6E73]">
+                                  {displayPhone && <span>{displayPhone}</span>}
+                                  {client.email && <span>· {client.email}</span>}
+                                </div>
                               </div>
 
-                              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-1">
-                                <p className="text-sm text-[#6E6E73] tabular-nums">
-                                  <span className="font-semibold text-[#1D1D1F]">
-                                    R{client.amountPaid.toLocaleString()}
-                                  </span>{" "}
-                                  (Expected R{client.expectedAmount.toLocaleString()}) ·
-                                  Paid on{" "}
-                                  <span className="font-medium text-[#1D1D1F]">
-                                    {formatDisplayDate(client.paidDate)}
-                                  </span>
-                                </p>
-
-                                {displayPhone ? (
-                                  <span className="text-xs text-[#6E6E73]">
-                                    · {displayPhone}
-                                  </span>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() => openEditClientModal(client)}
-                                    className="text-xs font-medium text-[#0071E3] hover:underline"
-                                  >
-                                    + Add phone
-                                  </button>
-                                )}
-
-                                {client.email && (
-                                  <span className="text-xs text-[#6E6E73]">
-                                    · {client.email}
-                                  </span>
-                                )}
-
+                              <div className="flex items-center gap-2">
                                 <button
                                   type="button"
-                                  onClick={() => openEditClientModal(client)}
-                                  className="text-[11px] font-semibold text-[#1D1D1F] flex items-center gap-1 bg-[#F5F5F7] hover:bg-[#E8E8ED] px-2.5 py-1 rounded-full transition"
+                                  onClick={() =>
+                                    handleToggleClientActiveStatus(client, "Active")
+                                  }
+                                  className="px-4 py-2 rounded-full bg-[#2E6F40] text-white text-xs font-semibold flex items-center gap-1.5 hover:opacity-90 transition"
                                 >
-                                  <Pencil className="w-3 h-3" />
-                                  Edit Client
+                                  <UserCheck className="w-3.5 h-3.5" />
+                                  Reactivate Client
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteClient(client)}
+                                  className="p-2 rounded-full bg-[#FFF5F5] text-[#FF3B30] hover:bg-[#FFEBEB]"
+                                >
+                                  <Trash2 className="w-4 h-4" />
                                 </button>
                               </div>
-
-                              {client.paymentNote && (
-                                <p className="text-xs text-[#86868B] mt-0.5">
-                                  {client.paymentNote}
-                                </p>
-                              )}
                             </div>
-
-                            <div className="flex flex-wrap items-center gap-2">
-                              {client.phone && client.phone !== "27" && (
-                                <button
-                                  onClick={() => openWhatsApp(client, "receipt")}
-                                  className="px-3.5 py-2 rounded-full bg-[#34C759]/12 text-[#248A3D] text-xs font-semibold flex items-center gap-1.5"
-                                >
-                                  <MessageCircle className="w-3.5 h-3.5" />
-                                  WhatsApp Receipt
-                                </button>
-                              )}
-                              {client.email && (
-                                <button
-                                  onClick={() => openEmail(client, "receipt")}
-                                  className="px-3.5 py-2 rounded-full bg-[#F5F5F7] text-[#1D1D1F] text-xs font-semibold flex items-center gap-1.5"
-                                >
-                                  <Mail className="w-3.5 h-3.5" />
-                                  Email Receipt
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })
+                          );
+                        })}
+                      </div>
                     )}
                   </div>
                 )}
@@ -3552,6 +5007,42 @@ export default function BusinessTrackerApp({
                   </div>
                 </section>
 
+                {/* Duplicate Wages / Expenses / Staff Banner */}
+                {(duplicateExpenseIds.length > 0 || duplicateStaffIds.length > 0) && (
+                  <div className="bg-[#FFF5F5] border border-[#FF3B30]/25 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs text-[#9B1C1C]">
+                      <CopyX className="w-4 h-4 shrink-0" />
+                      <span>
+                        Found{" "}
+                        {duplicateStaffIds.length > 0 && (
+                          <strong>
+                            {duplicateStaffIds.length} duplicate staff member(s)
+                          </strong>
+                        )}
+                        {duplicateStaffIds.length > 0 &&
+                        duplicateExpenseIds.length > 0
+                          ? " and "
+                          : ""}
+                        {duplicateExpenseIds.length > 0 && (
+                          <strong>
+                            {duplicateExpenseIds.length} duplicate wage/expense
+                            entry(s)
+                          </strong>
+                        )}
+                        .
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={handleRemoveDuplicateExpensesAndStaff}
+                      className="px-3.5 py-1.5 rounded-full bg-[#FF3B30] text-white text-xs font-semibold hover:opacity-90 transition"
+                    >
+                      Remove Duplicates
+                    </button>
+                  </div>
+                )}
+
                 {/* POP-TO-TOP SEARCH BAR FOR PAYROLL & EXPENSES */}
                 <div className="bg-white rounded-2xl p-2 border border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] flex items-center gap-2">
                   <Search className="w-4 h-4 text-[#0071E3] ml-2.5 shrink-0" />
@@ -3559,7 +5050,7 @@ export default function BusinessTrackerApp({
                     type="text"
                     value={expenseSearchQuery}
                     onChange={(e) => setExpenseSearchQuery(e.target.value)}
-                    placeholder="Search staff name, expense item, category, or amount (e.g. Samuel, Fuel, 1400) — matches pop to top..."
+                    placeholder="Search staff, expense, EFT/Cash/eWallet, or amount (e.g. Samuel, Cash, 1400) — matches pop to top..."
                     className="flex-1 bg-transparent text-xs sm:text-sm text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none py-1.5"
                   />
                   {expenseSearchQuery.trim() && (
@@ -3580,16 +5071,16 @@ export default function BusinessTrackerApp({
                   )}
                 </div>
 
-                {/* 1. STAFF PAYROLL ROSTER (FORTNIGHTLY & MONTH-END) */}
+                {/* 1. STAFF PAYROLL ROSTER */}
                 <div className="bg-white rounded-3xl p-5 border border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <h3 className="font-semibold text-sm text-[#1D1D1F]">
-                        Staff Payroll Roster (Fortnightly & Month-End)
+                        Staff Payroll Roster (Fortnightly &amp; Month-End)
                       </h3>
                       <p className="text-xs text-[#86868B]">
-                        Add staff in one go, filter by pay cycle, and tick to log into{" "}
-                        {formatMonthLabel(selectedMonth)}.
+                        Set EFT, eWallet, or Cash per staff member and tick Pay to log
+                        into {formatMonthLabel(selectedMonth)}.
                       </p>
                     </div>
                     <div className="flex flex-wrap gap-2">
@@ -3609,7 +5100,6 @@ export default function BusinessTrackerApp({
                     </div>
                   </div>
 
-                  {/* Pay Cycle Filter Pills */}
                   <div className="inline-flex p-1 rounded-full bg-[#F5F5F7] border border-black/[0.05]">
                     {(["All", "Fortnightly", "Month-End"] as const).map((cycle) => {
                       const count =
@@ -3643,102 +5133,131 @@ export default function BusinessTrackerApp({
                     </p>
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                      {displayedStaffList.map((staff) => (
-                        <div
-                          key={staff.id}
-                          className={`p-4 rounded-2xl border flex flex-col justify-between gap-3 transition ${
-                            staff.paidThisCycle
-                              ? "bg-[#34C759]/[0.06] border-[#34C759]/25"
-                              : "bg-[#F5F5F7]/70 border-black/[0.05]"
-                          }`}
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <p className="font-semibold text-sm text-[#1D1D1F]">
-                                  {staff.name}
+                      {displayedStaffList.map((staff) => {
+                        const isDupStaff = duplicateStaffIdSet.has(staff.id);
+                        return (
+                          <div
+                            key={staff.id}
+                            className={`p-4 rounded-2xl border flex flex-col justify-between gap-3 transition ${
+                              isDupStaff
+                                ? "bg-[#FFF5F5] border-[#FF3B30]/40"
+                                : staff.paidThisCycle
+                                ? "bg-[#34C759]/[0.06] border-[#34C759]/25"
+                                : "bg-[#F5F5F7]/70 border-black/[0.05]"
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <p className="font-semibold text-sm text-[#1D1D1F]">
+                                    {staff.name}
+                                  </p>
+                                  {isDupStaff && (
+                                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#FF3B30] text-white">
+                                      Duplicate
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                                      staff.payCycle === "Month-End"
+                                        ? "bg-[#0071E3]/12 text-[#0071E3]"
+                                        : "bg-[#FF9500]/15 text-[#B25000]"
+                                    }`}
+                                  >
+                                    {staff.payCycle}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-[#6E6E73] mt-0.5">
+                                  {staff.role}
                                 </p>
-                                <span
-                                  className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                                    staff.payCycle === "Month-End"
-                                      ? "bg-[#0071E3]/12 text-[#0071E3]"
-                                      : "bg-[#FF9500]/15 text-[#B25000]"
+                              </div>
+
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditStaffModal(staff)}
+                                  title="Edit staff details & payment method"
+                                  className="p-1.5 rounded-full text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-white"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteStaffMember(staff)}
+                                  title="Delete staff member"
+                                  className="p-1.5 rounded-full text-[#6E6E73] hover:text-[#FF3B30] hover:bg-white"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1">
+                              {PAYMENT_METHODS.map((method) => (
+                                <button
+                                  key={method}
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdateStaffPaymentMethod(staff, method)
+                                  }
+                                  className={`flex-1 py-1 rounded-full text-[10px] font-semibold transition ${
+                                    staff.paymentMethod === method
+                                      ? "bg-[#1D1D1F] text-white"
+                                      : "bg-white text-[#6E6E73] border border-black/[0.06] hover:text-[#1D1D1F]"
                                   }`}
                                 >
-                                  {staff.payCycle}
-                                </span>
+                                  {method}
+                                </button>
+                              ))}
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 pt-0.5">
+                              <div className="flex items-center gap-1">
+                                <span className="text-xs text-[#86868B]">R</span>
+                                <input
+                                  type="number"
+                                  value={staff.defaultWage}
+                                  onChange={(e) =>
+                                    handleUpdateStaffWage(staff.id, e.target.value)
+                                  }
+                                  disabled={staff.paidThisCycle}
+                                  className="w-24 bg-white border border-black/[0.08] rounded-lg px-2 py-1 text-xs font-semibold tabular-nums"
+                                />
                               </div>
-                              <p className="text-[11px] text-[#6E6E73] mt-0.5">
-                                {staff.role}
-                              </p>
-                            </div>
 
-                            <div className="flex items-center gap-1">
                               <button
-                                type="button"
-                                onClick={() => openEditStaffModal(staff)}
-                                title="Edit staff details"
-                                className="p-1.5 rounded-full text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-white"
+                                onClick={() => handleToggleStaffPaid(staff)}
+                                className={`px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 transition ${
+                                  staff.paidThisCycle
+                                    ? "bg-[#2E6F40] text-white"
+                                    : "bg-white border border-black/[0.08] text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                                }`}
                               >
-                                <Pencil className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteStaffMember(staff)}
-                                title="Remove staff member"
-                                className="p-1.5 rounded-full text-[#6E6E73] hover:text-[#FF3B30] hover:bg-white"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                {staff.paidThisCycle ? (
+                                  <>
+                                    <CheckSquare className="w-3.5 h-3.5" />
+                                    Paid ({staff.paymentMethod})
+                                  </>
+                                ) : (
+                                  <>
+                                    <Square className="w-3.5 h-3.5" />
+                                    Pay
+                                  </>
+                                )}
                               </button>
                             </div>
                           </div>
-
-                          <div className="flex items-center justify-between gap-2 pt-1">
-                            <div className="flex items-center gap-1">
-                              <span className="text-xs text-[#86868B]">R</span>
-                              <input
-                                type="number"
-                                value={staff.defaultWage}
-                                onChange={(e) =>
-                                  handleUpdateStaffWage(staff.id, e.target.value)
-                                }
-                                disabled={staff.paidThisCycle}
-                                className="w-24 bg-white border border-black/[0.08] rounded-lg px-2 py-1 text-xs font-semibold tabular-nums"
-                              />
-                            </div>
-
-                            <button
-                              onClick={() => handleToggleStaffPaid(staff)}
-                              className={`px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 transition ${
-                                staff.paidThisCycle
-                                  ? "bg-[#2E6F40] text-white"
-                                  : "bg-white border border-black/[0.08] text-[#1D1D1F] hover:bg-[#F5F5F7]"
-                              }`}
-                            >
-                              {staff.paidThisCycle ? (
-                                <>
-                                  <CheckSquare className="w-3.5 h-3.5" />
-                                  Paid
-                                </>
-                              ) : (
-                                <>
-                                  <Square className="w-3.5 h-3.5" />
-                                  Pay
-                                </>
-                              )}
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
 
-                {/* 2. RECORDED EXPENSES LEDGER (WITH EDIT & DELETE) */}
+                {/* 2. RECORDED EXPENSES & WAGES LEDGER */}
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between px-1">
                     <h3 className="font-semibold text-xs uppercase tracking-wider text-[#86868B]">
-                      Recorded Expenses ({formatMonthLabel(selectedMonth)}) ·{" "}
+                      Recorded Expenses &amp; Wages ({formatMonthLabel(selectedMonth)}) ·{" "}
                       {displayedMonthExpenses.length}
                     </h3>
                   </div>
@@ -3752,52 +5271,73 @@ export default function BusinessTrackerApp({
                         : `No expenses logged yet for ${formatMonthLabel(selectedMonth)}.`}
                     </div>
                   ) : (
-                    displayedMonthExpenses.map((exp) => (
-                      <div
-                        key={exp.id}
-                        className={`bg-white rounded-2xl p-4 border flex items-center justify-between gap-3 ${
-                          expenseSearchQuery.trim()
-                            ? "border-[#0071E3]/40 shadow-[0_4px_12px_rgba(0,113,227,0.06)]"
-                            : "border-black/[0.06]"
-                        }`}
-                      >
-                        <div>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <h3 className="font-semibold text-sm text-[#1D1D1F]">
-                              {exp.title}
-                            </h3>
-                            <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#F5F5F7] text-[#6E6E73]">
-                              {exp.category}
-                            </span>
+                    displayedMonthExpenses.map((exp) => {
+                      const isDupExp = duplicateExpenseIdSet.has(exp.id);
+                      return (
+                        <div
+                          key={exp.id}
+                          className={`bg-white rounded-2xl p-4 border flex items-center justify-between gap-3 ${
+                            isDupExp
+                              ? "border-[#FF3B30]/40 bg-[#FFF5F5]/40"
+                              : expenseSearchQuery.trim()
+                              ? "border-[#0071E3]/40 shadow-[0_4px_12px_rgba(0,113,227,0.06)]"
+                              : "border-black/[0.06]"
+                          }`}
+                        >
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h3 className="font-semibold text-sm text-[#1D1D1F]">
+                                {exp.title}
+                              </h3>
+                              {isDupExp && (
+                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#FF3B30] text-white">
+                                  Duplicate
+                                </span>
+                              )}
+                              <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#F5F5F7] text-[#6E6E73]">
+                                {exp.category}
+                              </span>
+                              <span
+                                className={`text-[11px] px-2.5 py-0.5 rounded-full font-semibold ${
+                                  exp.paymentMethod === "Cash"
+                                    ? "bg-[#FF9500]/15 text-[#B25000]"
+                                    : exp.paymentMethod === "eWallet"
+                                    ? "bg-[#0071E3]/12 text-[#0071E3]"
+                                    : "bg-[#34C759]/15 text-[#248A3D]"
+                                }`}
+                              >
+                                {exp.paymentMethod}
+                              </span>
+                            </div>
+                            <p className="text-xs text-[#86868B] mt-0.5">
+                              {formatDisplayDate(exp.date)}
+                              {exp.staffName ? ` · ${exp.staffName}` : ""}
+                            </p>
                           </div>
-                          <p className="text-xs text-[#86868B] mt-0.5">
-                            {formatDisplayDate(exp.date)}
-                            {exp.staffName ? ` · ${exp.staffName}` : ""}
-                          </p>
-                        </div>
 
-                        <div className="flex items-center gap-2">
-                          <p className="font-semibold text-sm text-[#1D1D1F] tabular-nums mr-1">
-                            -R{exp.amount.toLocaleString()}
-                          </p>
-                          <button
-                            type="button"
-                            onClick={() => openEditExpenseModal(exp)}
-                            title="Edit expense"
-                            className="p-1.5 rounded-full text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-[#F5F5F7]"
-                          >
-                            <Pencil className="w-4 h-4" />
-                          </button>
-                          <button
-                            onClick={() => handleDeleteExpense(exp)}
-                            title="Remove expense"
-                            className="p-1.5 rounded-full text-[#86868B] hover:text-[#FF3B30] hover:bg-[#F5F5F7]"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          <div className="flex items-center gap-2">
+                            <p className="font-semibold text-sm text-[#1D1D1F] tabular-nums mr-1">
+                              -R{exp.amount.toLocaleString()}
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => openEditExpenseModal(exp)}
+                              title="Edit expense & payment method"
+                              className="p-1.5 rounded-full text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-[#F5F5F7]"
+                            >
+                              <Pencil className="w-4 h-4" />
+                            </button>
+                            <button
+                              onClick={() => handleDeleteExpense(exp)}
+                              title="Delete expense"
+                              className="p-1.5 rounded-full text-[#86868B] hover:text-[#FF3B30] hover:bg-[#F5F5F7]"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
 
@@ -3806,7 +5346,7 @@ export default function BusinessTrackerApp({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h3 className="font-semibold text-sm text-[#1D1D1F]">
-                        Scheduled Bills, Vehicle Services & Task Reminders
+                        Scheduled Bills, Vehicle Services &amp; Task Reminders
                       </h3>
                       <p className="text-xs text-[#86868B]">
                         Configure once-off, weekly, monthly, quarterly, or custom-day
@@ -3880,14 +5420,14 @@ export default function BusinessTrackerApp({
             )}
 
             {/* ===================================================================== */}
-            {/* PAGE 3: AREA TIMETABLE & CREW VISIT ROSTER (SUPERVISOR / INVOICE CHECK)*/}
+            {/* PAGE 3: AREA TIMETABLE & CREW VISIT ROSTER                            */}
             {/* ===================================================================== */}
             {activePage === "timetable" && (
               <div className="space-y-5">
                 <div className="bg-white rounded-3xl p-5 border border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-base font-semibold text-[#1D1D1F]">
-                      Area Timetable & Field Crew Visit Roster
+                      Area Timetable &amp; Field Crew Visit Roster
                     </h2>
                     <p className="text-xs text-[#6E6E73] mt-0.5">
                       Track which team covers each area by day, verify completed
@@ -4089,6 +5629,7 @@ export default function BusinessTrackerApp({
                 <button
                   onClick={() => {
                     setActivePage("clients");
+                    setClientViewMode("monthly");
                     setClientTab("unpaid");
                     setOnlyUninvoicedFilter(true);
                   }}
@@ -4142,6 +5683,315 @@ export default function BusinessTrackerApp({
             ))}
           </div>
         </aside>
+      )}
+
+      {/* MODAL: EDIT WHATSAPP & EMAIL MESSAGE TEMPLATES */}
+      {showTemplatesModal && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
+          <form
+            onSubmit={handleSaveTemplates}
+            className="bg-white rounded-3xl max-w-lg w-full p-6 space-y-4 border border-black/[0.08] shadow-2xl max-h-[92vh] overflow-y-auto"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-semibold text-lg text-[#1D1D1F]">
+                WhatsApp &amp; Email Message Templates
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowTemplatesModal(false)}
+                className="p-1 rounded-full hover:bg-[#F5F5F7]"
+              >
+                <X className="w-5 h-5 text-[#6E6E73]" />
+              </button>
+            </div>
+
+            <div className="bg-[#F5F5F7] rounded-2xl p-3 text-[11px] text-[#6E6E73] space-y-1">
+              <p className="font-semibold text-[#1D1D1F]">Available smart tags:</p>
+              <p>
+                <code>{"{Name}"}</code> · <code>{"{Address}"}</code> ·{" "}
+                <code>{"{Amount}"}</code> · <code>{"{Month}"}</code> ·{" "}
+                <code>{"{Arrears}"}</code> · <code>{"{Method}"}</code> ·{" "}
+                <code>{"{Date}"}</code> · <code>{"{Company}"}</code>
+              </p>
+            </div>
+
+            <label className="flex items-center justify-between bg-[#34C759]/10 border border-[#34C759]/25 rounded-2xl px-3.5 py-2.5 cursor-pointer">
+              <div>
+                <p className="text-xs font-semibold text-[#248A3D]">
+                  Send WhatsApp Messages in Italics (_..._)
+                </p>
+                <p className="text-[11px] text-[#6E6E73]">
+                  Automatically wraps WhatsApp reminders &amp; receipts in underscores
+                  so they stand out from everyday chats.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={templatesForm.waItalic}
+                onChange={(e) =>
+                  setTemplatesForm({ ...templatesForm, waItalic: e.target.checked })
+                }
+                className="w-4 h-4 accent-[#2E6F40]"
+              />
+            </label>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#1D1D1F] mb-1">
+                WhatsApp Payment Reminder
+              </label>
+              <textarea
+                rows={3}
+                value={templatesForm.waReminderTemplate}
+                onChange={(e) =>
+                  setTemplatesForm({
+                    ...templatesForm,
+                    waReminderTemplate: e.target.value,
+                  })
+                }
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-xs focus:bg-white focus:border-[#0071E3] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#1D1D1F] mb-1">
+                WhatsApp Payment Receipt
+              </label>
+              <textarea
+                rows={3}
+                value={templatesForm.waReceiptTemplate}
+                onChange={(e) =>
+                  setTemplatesForm({
+                    ...templatesForm,
+                    waReceiptTemplate: e.target.value,
+                  })
+                }
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-xs focus:bg-white focus:border-[#0071E3] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#1D1D1F] mb-1">
+                Email Payment Reminder
+              </label>
+              <textarea
+                rows={3}
+                value={templatesForm.emailReminderTemplate}
+                onChange={(e) =>
+                  setTemplatesForm({
+                    ...templatesForm,
+                    emailReminderTemplate: e.target.value,
+                  })
+                }
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-xs focus:bg-white focus:border-[#0071E3] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#1D1D1F] mb-1">
+                Email Payment Receipt
+              </label>
+              <textarea
+                rows={3}
+                value={templatesForm.emailReceiptTemplate}
+                onChange={(e) =>
+                  setTemplatesForm({
+                    ...templatesForm,
+                    emailReceiptTemplate: e.target.value,
+                  })
+                }
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-xs focus:bg-white focus:border-[#0071E3] focus:outline-none"
+              />
+            </div>
+
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() =>
+                  setTemplatesForm({
+                    waReminderTemplate: DEFAULT_WA_REMINDER,
+                    waReceiptTemplate: DEFAULT_WA_RECEIPT,
+                    emailReminderTemplate: DEFAULT_EMAIL_REMINDER,
+                    emailReceiptTemplate: DEFAULT_EMAIL_RECEIPT,
+                    waItalic: true,
+                  })
+                }
+                className="px-3.5 py-2.5 rounded-full bg-[#F5F5F7] text-xs font-semibold text-[#6E6E73]"
+              >
+                Reset Defaults
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="flex-1 py-2.5 rounded-full bg-[#0071E3] disabled:opacity-50 text-white text-xs font-semibold hover:opacity-90 transition"
+              >
+                {saving ? "Saving..." : "Save Templates"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL: ADD AD-HOC JOB / PAYMENT TO CLIENT */}
+      {adHocTargetClient && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
+          <form
+            onSubmit={handleSaveAdHocJob}
+            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-3.5 border border-black/[0.08] shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-semibold text-lg text-[#1D1D1F]">
+                Add Ad-Hoc Job / Payment
+              </h3>
+              <button
+                type="button"
+                onClick={() => setAdHocTargetClient(null)}
+                className="p-1 rounded-full hover:bg-[#F5F5F7]"
+              >
+                <X className="w-5 h-5 text-[#6E6E73]" />
+              </button>
+            </div>
+
+            <div className="bg-[#F5F5F7] rounded-2xl p-3 text-xs">
+              <p className="font-semibold text-[#1D1D1F]">
+                {adHocTargetClient.name}
+                {adHocTargetClient.address ? ` (${adHocTargetClient.address})` : ""}
+              </p>
+              <p className="text-[#6E6E73] mt-0.5">
+                Log a separate job or payment in {formatMonthLabel(selectedMonth)}.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Job / Service Description
+              </label>
+              <input
+                required
+                placeholder="e.g. Rubble removal / Tree felling / Once-off cleanup"
+                value={newAdHocJobForm.description}
+                onChange={(e) =>
+                  setNewAdHocJobForm({
+                    ...newAdHocJobForm,
+                    description: e.target.value,
+                  })
+                }
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                  Job Date
+                </label>
+                <input
+                  required
+                  type="date"
+                  value={newAdHocJobForm.jobDate}
+                  onChange={(e) =>
+                    setNewAdHocJobForm({
+                      ...newAdHocJobForm,
+                      jobDate: e.target.value,
+                    })
+                  }
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                  Quoted Amount (R)
+                </label>
+                <input
+                  required
+                  type="number"
+                  placeholder="e.g. 850"
+                  value={newAdHocJobForm.quotedAmount}
+                  onChange={(e) =>
+                    setNewAdHocJobForm({
+                      ...newAdHocJobForm,
+                      quotedAmount: e.target.value,
+                    })
+                  }
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-sm font-semibold"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Job Payment Status
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                {(["Quoted", "Unpaid", "Paid"] as AdHocJobStatus[]).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() =>
+                      setNewAdHocJobForm({ ...newAdHocJobForm, status: st })
+                    }
+                    className={`py-2 rounded-full text-xs font-semibold transition ${
+                      newAdHocJobForm.status === st
+                        ? "bg-[#1D1D1F] text-white"
+                        : "bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]"
+                    }`}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {newAdHocJobForm.status === "Paid" && (
+              <div className="grid grid-cols-2 gap-2.5 pt-1">
+                <div>
+                  <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                    Payment Method
+                  </label>
+                  <select
+                    value={newAdHocJobForm.paymentMethod}
+                    onChange={(e) =>
+                      setNewAdHocJobForm({
+                        ...newAdHocJobForm,
+                        paymentMethod: e.target.value as PaymentMethod,
+                      })
+                    }
+                    className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-2 text-xs font-semibold"
+                  >
+                    {PAYMENT_METHODS.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                    Paid Date
+                  </label>
+                  <input
+                    type="date"
+                    value={newAdHocJobForm.paidDate}
+                    onChange={(e) =>
+                      setNewAdHocJobForm({
+                        ...newAdHocJobForm,
+                        paidDate: e.target.value,
+                      })
+                    }
+                    className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={saving}
+              className="w-full bg-[#2E6F40] disabled:opacity-50 text-white py-3 rounded-full font-semibold text-sm hover:opacity-90 transition mt-2"
+            >
+              {saving ? "Saving..." : "Save Job Entry"}
+            </button>
+          </form>
+        </div>
       )}
 
       {/* MODAL: ADD / EDIT STAFF IN ONE GO */}
@@ -4218,6 +6068,30 @@ export default function BusinessTrackerApp({
 
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Payment Method (EFT / eWallet / Cash)
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                {PAYMENT_METHODS.map((method) => (
+                  <button
+                    key={method}
+                    type="button"
+                    onClick={() =>
+                      setStaffForm({ ...staffForm, paymentMethod: method })
+                    }
+                    className={`py-2 rounded-full text-xs font-semibold transition ${
+                      staffForm.paymentMethod === method
+                        ? "bg-[#1D1D1F] text-white"
+                        : "bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]"
+                    }`}
+                  >
+                    {method}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
                 Role / Team (Optional)
               </label>
               <input
@@ -4254,153 +6128,12 @@ export default function BusinessTrackerApp({
         </div>
       )}
 
-      {/* MODAL: ADD AREA SCHEDULE (TIMETABLE & CREW ROSTER) */}
-      {showAddRouteModal && (
-        <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
-          <form
-            onSubmit={handleAddRouteEntry}
-            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-3.5 border border-black/[0.08] shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="font-semibold text-lg text-[#1D1D1F]">
-                Add Area Schedule
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowAddRouteModal(false)}
-                className="p-1 rounded-full hover:bg-[#F5F5F7]"
-              >
-                <X className="w-5 h-5 text-[#6E6E73]" />
-              </button>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                Day of Week
-              </label>
-              <select
-                value={newRouteForm.dayOfWeek}
-                onChange={(e) =>
-                  setNewRouteForm({ ...newRouteForm, dayOfWeek: e.target.value })
-                }
-                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
-              >
-                {DAYS_OF_WEEK.map((d) => (
-                  <option key={d} value={d}>
-                    {d}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                Area / Suburb / Route
-              </label>
-              <input
-                required
-                placeholder="e.g. Weltevreden Park / Constantia Kloof"
-                value={newRouteForm.areaName}
-                onChange={(e) =>
-                  setNewRouteForm({ ...newRouteForm, areaName: e.target.value })
-                }
-                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                Assigned Team / Supervisor
-              </label>
-              <input
-                required
-                placeholder="e.g. Team A (Samuel & Paul)"
-                value={newRouteForm.teamName}
-                onChange={(e) =>
-                  setNewRouteForm({ ...newRouteForm, teamName: e.target.value })
-                }
-                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={saving}
-              className="w-full bg-[#1D1D1F] disabled:opacity-50 text-white py-3 rounded-full font-semibold text-sm mt-2"
-            >
-              {saving ? "Saving..." : "Save to Timetable"}
-            </button>
-          </form>
-        </div>
-      )}
-
-      {/* MODAL: REASON WHY AREA WAS NOT DONE */}
-      {notDoneTargetRoute && (
-        <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
-          <form
-            onSubmit={handleConfirmRouteNotDone}
-            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-3.5 border border-black/[0.08] shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="font-semibold text-lg text-[#1D1D1F]">
-                Reason Area Not Done
-              </h3>
-              <button
-                type="button"
-                onClick={() => setNotDoneTargetRoute(null)}
-                className="p-1 rounded-full hover:bg-[#F5F5F7]"
-              >
-                <X className="w-5 h-5 text-[#6E6E73]" />
-              </button>
-            </div>
-
-            <div className="bg-[#F5F5F7] rounded-2xl p-3 text-xs text-[#6E6E73]">
-              <strong className="text-[#1D1D1F]">
-                {notDoneTargetRoute.areaName}
-              </strong>{" "}
-              ({notDoneTargetRoute.dayOfWeek} · {notDoneTargetRoute.teamName})
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                Why was this area not completed?
-              </label>
-              <textarea
-                required
-                rows={3}
-                placeholder="e.g. Heavy rain in the afternoon, locked gate, or rescheduled to Thursday..."
-                value={notDoneReasonInput}
-                onChange={(e) => setNotDoneReasonInput(e.target.value)}
-                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm focus:bg-white focus:border-[#0071E3] focus:outline-none"
-              />
-            </div>
-
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => setNotDoneTargetRoute(null)}
-                className="flex-1 py-2.5 rounded-full bg-[#F5F5F7] text-xs font-semibold text-[#1D1D1F]"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="flex-1 py-2.5 rounded-full bg-[#FF3B30] disabled:opacity-50 text-white text-xs font-semibold"
-              >
-                {saving ? "Saving..." : "Save Not Done Reason"}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* MODAL: EDIT CLIENT DETAILS (NAME, ADDRESS, PHONE, EMAIL, AMOUNT, TYPE) */}
+      {/* MODAL: EDIT CLIENT DETAILS (INCLUDING ACTIVE/INACTIVE & EFT/eWALLET/CASH) */}
       {editingClient && (
         <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
           <form
             onSubmit={handleSaveEditedClient}
-            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-3.5 border border-black/[0.08] shadow-2xl"
+            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-3.5 border border-black/[0.08] shadow-2xl max-h-[92vh] overflow-y-auto"
           >
             <div className="flex items-center justify-between">
               <h3 className="font-semibold text-lg text-[#1D1D1F]">
@@ -4421,7 +6154,6 @@ export default function BusinessTrackerApp({
               </label>
               <input
                 required
-                placeholder="e.g. Craig Holwill"
                 value={editClientForm.name}
                 onChange={(e) =>
                   setEditClientForm({ ...editClientForm, name: e.target.value })
@@ -4435,7 +6167,7 @@ export default function BusinessTrackerApp({
                 Property / Street Address
               </label>
               <input
-                placeholder="e.g. 2 Plane St / 9 Karee"
+                placeholder="e.g. 2 Plane St / 14 Acacia Ave"
                 value={editClientForm.address}
                 onChange={(e) =>
                   setEditClientForm({ ...editClientForm, address: e.target.value })
@@ -4447,10 +6179,10 @@ export default function BusinessTrackerApp({
             <div className="grid grid-cols-2 gap-2.5">
               <div>
                 <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                  WhatsApp / Phone
+                  Phone / WhatsApp
                 </label>
                 <input
-                  placeholder="082 123 4567"
+                  placeholder="082 555 0101"
                   value={editClientForm.phone}
                   onChange={(e) =>
                     setEditClientForm({ ...editClientForm, phone: e.target.value })
@@ -4464,7 +6196,7 @@ export default function BusinessTrackerApp({
                 </label>
                 <input
                   type="email"
-                  placeholder="client@email.co.za"
+                  placeholder="client@email.com"
                   value={editClientForm.email}
                   onChange={(e) =>
                     setEditClientForm({ ...editClientForm, email: e.target.value })
@@ -4477,24 +6209,7 @@ export default function BusinessTrackerApp({
             <div className="grid grid-cols-2 gap-2.5">
               <div>
                 <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                  Expected Amount (R)
-                </label>
-                <input
-                  required
-                  type="number"
-                  value={editClientForm.expectedAmount}
-                  onChange={(e) =>
-                    setEditClientForm({
-                      ...editClientForm,
-                      expectedAmount: e.target.value,
-                    })
-                  }
-                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm font-semibold focus:bg-white focus:border-[#0071E3] focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                  Service Frequency
+                  Service Type
                 </label>
                 <select
                   value={editClientForm.serviceType}
@@ -4504,22 +6219,147 @@ export default function BusinessTrackerApp({
                       serviceType: e.target.value as "Monthly" | "Ad-Hoc",
                     })
                   }
-                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-2.5 text-xs font-semibold"
                 >
                   <option value="Monthly">Monthly Contract</option>
-                  <option value="Ad-Hoc">Ad-Hoc / Once-Off</option>
+                  <option value="Ad-Hoc">Ad-Hoc (Once-Off Jobs)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                  Client Status
+                </label>
+                <select
+                  value={editClientForm.clientStatus}
+                  onChange={(e) =>
+                    setEditClientForm({
+                      ...editClientForm,
+                      clientStatus: e.target.value as "Active" | "Inactive",
+                    })
+                  }
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-2.5 text-xs font-semibold"
+                >
+                  <option value="Active">Active</option>
+                  <option value="Inactive">Inactive / Past</option>
                 </select>
               </div>
             </div>
 
-            <label className="flex items-center gap-2 text-xs text-[#6E6E73] pt-1 cursor-pointer">
+            {editClientForm.serviceType === "Monthly" && (
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                    Monthly Rate (R)
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    value={editClientForm.expectedAmount}
+                    onChange={(e) =>
+                      setEditClientForm({
+                        ...editClientForm,
+                        expectedAmount: e.target.value,
+                      })
+                    }
+                    className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm font-semibold focus:bg-white focus:border-[#0071E3] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                    Preferred Contact
+                  </label>
+                  <select
+                    value={editClientForm.preferredContact}
+                    onChange={(e) =>
+                      setEditClientForm({
+                        ...editClientForm,
+                        preferredContact: e.target.value as ContactChannel,
+                      })
+                    }
+                    className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+                  >
+                    <option value="WhatsApp">WhatsApp</option>
+                    <option value="Email">Email</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
+            {editingClient.status === "paid" &&
+              editClientForm.serviceType === "Monthly" && (
+                <div className="bg-[#34C759]/[0.07] border border-[#34C759]/25 rounded-2xl p-3.5 space-y-2.5">
+                  <p className="text-[11px] font-semibold text-[#248A3D] uppercase tracking-wider">
+                    Recorded Payment Details
+                  </p>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {PAYMENT_METHODS.map((method) => (
+                      <button
+                        key={method}
+                        type="button"
+                        onClick={() =>
+                          setEditClientForm({
+                            ...editClientForm,
+                            paymentMethod: method,
+                          })
+                        }
+                        className={`py-1.5 rounded-full text-xs font-semibold transition ${
+                          editClientForm.paymentMethod === method
+                            ? "bg-[#2E6F40] text-white"
+                            : "bg-white text-[#1D1D1F] border border-black/[0.08]"
+                        }`}
+                      >
+                        {method}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#6E6E73] mb-1">
+                        Amount Paid (R)
+                      </label>
+                      <input
+                        type="number"
+                        value={editClientForm.amountPaid}
+                        onChange={(e) =>
+                          setEditClientForm({
+                            ...editClientForm,
+                            amountPaid: e.target.value,
+                          })
+                        }
+                        className="w-full bg-white border border-black/[0.08] rounded-xl px-3 py-1.5 text-xs font-semibold"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#6E6E73] mb-1">
+                        Paid Date
+                      </label>
+                      <input
+                        type="date"
+                        value={editClientForm.paidDate}
+                        onChange={(e) =>
+                          setEditClientForm({
+                            ...editClientForm,
+                            paidDate: e.target.value,
+                          })
+                        }
+                        className="w-full bg-white border border-black/[0.08] rounded-xl px-3 py-1.5 text-xs"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+            <label className="flex items-start gap-2.5 bg-[#F5F5F7] rounded-2xl p-3 cursor-pointer">
               <input
                 type="checkbox"
                 checked={applyClientEditToAllMonths}
                 onChange={(e) => setApplyClientEditToAllMonths(e.target.checked)}
-                className="rounded border-black/20 text-[#0071E3]"
+                className="mt-0.5 rounded border-black/20 text-[#0071E3] focus:ring-[#0071E3]"
               />
-              Also update name, phone, email &amp; base rate across all other months
+              <span className="text-xs text-[#1D1D1F] leading-snug">
+                Also update contact details &amp; status across all months for this
+                client.
+              </span>
             </label>
 
             <div className="flex gap-2 pt-2">
@@ -4542,13 +6382,152 @@ export default function BusinessTrackerApp({
         </div>
       )}
 
-      {/* MODAL: MANAGE COMPANY */}
-      {showManageCompanyModal && activeWorkspace && (
+      {/* MODAL: ADD AREA SCHEDULE */}
+      {showAddRouteModal && (
         <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-5 border border-black/[0.08] shadow-2xl max-h-[90vh] overflow-y-auto">
+          <form
+            onSubmit={handleAddRouteEntry}
+            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 border border-black/[0.08] shadow-2xl"
+          >
             <div className="flex items-center justify-between">
               <h3 className="font-semibold text-lg text-[#1D1D1F]">
-                Company Settings & Archive
+                Add Area Schedule
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAddRouteModal(false)}
+                className="p-1 rounded-full hover:bg-[#F5F5F7]"
+              >
+                <X className="w-5 h-5 text-[#6E6E73]" />
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Day of the Week
+              </label>
+              <select
+                value={newRouteForm.dayOfWeek}
+                onChange={(e) =>
+                  setNewRouteForm({ ...newRouteForm, dayOfWeek: e.target.value })
+                }
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm font-medium"
+              >
+                {DAYS_OF_WEEK.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Area / Suburb / Complex Name
+              </label>
+              <input
+                required
+                placeholder="e.g. Weltevreden Park / Noordheuwel"
+                value={newRouteForm.areaName}
+                onChange={(e) =>
+                  setNewRouteForm({ ...newRouteForm, areaName: e.target.value })
+                }
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Assigned Team / Crew Members
+              </label>
+              <input
+                required
+                placeholder="e.g. Team 1 (Samuel & Paul)"
+                value={newRouteForm.teamName}
+                onChange={(e) =>
+                  setNewRouteForm({ ...newRouteForm, teamName: e.target.value })
+                }
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={saving}
+              className="w-full bg-[#1D1D1F] text-white py-3 rounded-full font-semibold text-sm hover:bg-black/85 transition"
+            >
+              {saving ? "Saving..." : "Save Area Schedule"}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL: LOG REASON WHY AREA WAS NOT DONE */}
+      {notDoneTargetRoute && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
+          <form
+            onSubmit={handleConfirmRouteNotDone}
+            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 border border-black/[0.08] shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-semibold text-lg text-[#1D1D1F]">
+                Log Area Not Done
+              </h3>
+              <button
+                type="button"
+                onClick={() => setNotDoneTargetRoute(null)}
+                className="p-1 rounded-full hover:bg-[#F5F5F7]"
+              >
+                <X className="w-5 h-5 text-[#6E6E73]" />
+              </button>
+            </div>
+
+            <div className="bg-[#FFF5F5] border border-[#FF3B30]/20 rounded-2xl p-3 text-xs text-[#9B1C1C]">
+              <strong>{notDoneTargetRoute.areaName}</strong> (
+              {notDoneTargetRoute.dayOfWeek} · {notDoneTargetRoute.teamName})
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Reason Why It Was Not Done
+              </label>
+              <textarea
+                required
+                rows={3}
+                placeholder="e.g. Heavy rain — rescheduled to Thursday / Client gate locked / Mower breakdown"
+                value={notDoneReasonInput}
+                onChange={(e) => setNotDoneReasonInput(e.target.value)}
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm focus:bg-white focus:border-[#0071E3] focus:outline-none"
+              />
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setNotDoneTargetRoute(null)}
+                className="flex-1 py-2.5 rounded-full bg-[#F5F5F7] text-xs font-semibold text-[#1D1D1F]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="flex-1 py-2.5 rounded-full bg-[#FF3B30] text-white text-xs font-semibold"
+              >
+                Save Reason
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL: MANAGE COMPANY (RENAME, ARCHIVE, RESTORE, PERMANENT DELETE) */}
+      {showManageCompanyModal && activeWorkspace && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-3xl max-w-lg w-full p-6 space-y-5 border border-black/[0.08] shadow-2xl max-h-[92vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h3 className="font-semibold text-lg text-[#1D1D1F]">
+                Company Settings
               </h3>
               <button
                 type="button"
@@ -4559,18 +6538,22 @@ export default function BusinessTrackerApp({
               </button>
             </div>
 
-            <form onSubmit={handleUpdateWorkspaceDetails} className="space-y-3">
+            <form
+              onSubmit={handleUpdateWorkspaceDetails}
+              className="space-y-3 border-b border-black/[0.06] pb-5"
+            >
               <div>
                 <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                  Company Name
+                  Company / Workspace Name
                 </label>
                 <input
                   required
                   value={editCompanyName}
                   onChange={(e) => setEditCompanyName(e.target.value)}
-                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-sm"
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm focus:bg-white focus:border-[#0071E3] focus:outline-none"
                 />
               </div>
+
               <div>
                 <label className="block text-xs font-medium text-[#6E6E73] mb-1">
                   Monthly Invoice Run Day
@@ -4584,55 +6567,57 @@ export default function BusinessTrackerApp({
                   className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-sm"
                 />
               </div>
+
               <button
                 type="submit"
                 disabled={saving}
                 className="w-full bg-[#1D1D1F] disabled:opacity-50 text-white py-2.5 rounded-full font-semibold text-xs hover:bg-black/85 transition"
               >
-                {saving ? "Saving..." : "Save Company Details"}
+                Save Company Details
               </button>
             </form>
 
-            <div className="pt-4 border-t border-black/[0.06] space-y-2">
-              <h4 className="text-xs font-semibold text-[#1D1D1F]">
-                Archive Workspace
-              </h4>
-              <p className="text-xs text-[#6E6E73]">
-                Hides <strong>{activeWorkspace.name}</strong> from your active
-                company switcher while keeping all past clients, receipts, and
-                expenses safely stored.
+            <div className="bg-[#F5F5F7] rounded-2xl p-4 space-y-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#1D1D1F]">
+                <Archive className="w-4 h-4 text-[#0071E3]" />
+                <span>Archive Company (Safe Hide — Keeps All Records)</span>
+              </div>
+              <p className="text-xs text-[#6E6E73] leading-relaxed">
+                Archiving hides <strong>{activeWorkspace.name}</strong> from your
+                active dropdown without deleting any clients, payments, or expenses.
+                You can restore it anytime.
               </p>
               <button
                 type="button"
-                onClick={handleArchiveActiveWorkspace}
                 disabled={saving}
-                className="w-full bg-[#F5F5F7] hover:bg-[#E8E8ED] text-[#1D1D1F] py-2.5 rounded-full font-semibold text-xs flex items-center justify-center gap-1.5 transition"
+                onClick={handleArchiveActiveWorkspace}
+                className="px-4 py-2 rounded-full bg-white border border-black/[0.1] text-xs font-semibold text-[#1D1D1F] hover:bg-[#E8E8ED] transition"
               >
-                <Archive className="w-3.5 h-3.5" />
                 Archive {activeWorkspace.name}
               </button>
             </div>
 
             {archivedWorkspaces.length > 0 && (
-              <div className="pt-4 border-t border-black/[0.06] space-y-2">
-                <h4 className="text-xs font-semibold text-[#1D1D1F]">
+              <div className="space-y-2">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-[#86868B]">
                   Archived Companies ({archivedWorkspaces.length})
-                </h4>
-                <div className="space-y-1.5">
+                </p>
+                <div className="space-y-2">
                   {archivedWorkspaces.map((ws) => (
                     <div
                       key={ws.id}
-                      className="flex items-center justify-between bg-[#F5F5F7] rounded-2xl px-3.5 py-2"
+                      className="flex items-center justify-between bg-[#F5F5F7] rounded-2xl px-3.5 py-2.5"
                     >
                       <span className="text-xs font-medium text-[#1D1D1F]">
                         {ws.name}
                       </span>
                       <button
                         type="button"
+                        disabled={saving}
                         onClick={() => handleRestoreWorkspace(ws.id)}
                         className="text-xs font-semibold text-[#0071E3] hover:underline flex items-center gap-1"
                       >
-                        <RotateCcw className="w-3 h-3" />
+                        <RotateCcw className="w-3.5 h-3.5" />
                         Restore
                       </button>
                     </div>
@@ -4641,471 +6626,41 @@ export default function BusinessTrackerApp({
               </div>
             )}
 
-            <div className="pt-4 border-t border-black/[0.06] space-y-2.5">
-              <h4 className="text-xs font-semibold text-[#FF3B30]">
-                Permanently Delete Workspace
-              </h4>
-              <p className="text-xs text-[#6E6E73]">
-                This permanently deletes <strong>{activeWorkspace.name}</strong>{" "}
-                and all its clients, payroll, reminders, and expenses. Type{" "}
+            <div className="bg-[#FFF5F5] border border-[#FF3B30]/20 rounded-2xl p-4 space-y-2.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#9B1C1C]">
+                <AlertTriangle className="w-4 h-4 text-[#FF3B30]" />
+                <span>Permanently Delete Company</span>
+              </div>
+              <p className="text-xs text-[#9B1C1C]/85 leading-relaxed">
+                This permanently erases <strong>{activeWorkspace.name}</strong> and
+                every client, payment, staff member, and expense inside it. Type{" "}
                 <strong>{activeWorkspace.name}</strong> below to confirm:
               </p>
               <input
+                type="text"
                 placeholder={activeWorkspace.name}
                 value={deleteConfirmText}
                 onChange={(e) => setDeleteConfirmText(e.target.value)}
-                className="w-full bg-[#FFF5F5] border border-[#FF3B30]/25 rounded-2xl px-3.5 py-2 text-xs text-[#9B1C1C]"
+                className="w-full bg-white border border-[#FF3B30]/30 rounded-xl px-3 py-2 text-xs text-[#1D1D1F]"
               />
               <button
                 type="button"
-                onClick={handleDeleteActiveWorkspace}
                 disabled={
                   saving ||
                   deleteConfirmText.trim().toLowerCase() !==
                     activeWorkspace.name.trim().toLowerCase()
                 }
-                className="w-full bg-[#FF3B30] disabled:opacity-35 text-white py-2.5 rounded-full font-semibold text-xs flex items-center justify-center gap-1.5 transition"
+                onClick={handleDeleteActiveWorkspace}
+                className="w-full py-2.5 rounded-full bg-[#FF3B30] disabled:opacity-40 text-white text-xs font-semibold transition"
               >
-                <Trash2 className="w-3.5 h-3.5" />
-                Delete Permanently
+                Permanently Delete {activeWorkspace.name}
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* MODAL: ADD CLIENT */}
-      {showAddClientModal && (
-        <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-3xl max-w-lg w-full p-6 space-y-4 border border-black/[0.08] shadow-2xl max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between">
-              <h3 className="font-semibold text-lg text-[#1D1D1F]">Add Clients</h3>
-              <button
-                type="button"
-                onClick={() => setShowAddClientModal(false)}
-                className="p-1 rounded-full hover:bg-[#F5F5F7]"
-              >
-                <X className="w-5 h-5 text-[#6E6E73]" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 p-1 rounded-full bg-[#F5F5F7] border border-black/[0.05]">
-              <button
-                type="button"
-                onClick={() => setClientModalMode("manual")}
-                className={`py-1.5 rounded-full text-xs font-semibold transition ${
-                  clientModalMode === "manual"
-                    ? "bg-white text-[#1D1D1F] shadow-sm"
-                    : "text-[#6E6E73]"
-                }`}
-              >
-                Type Single Client
-              </button>
-              <button
-                type="button"
-                onClick={() => setClientModalMode("csv")}
-                className={`py-1.5 rounded-full text-xs font-semibold transition flex items-center justify-center gap-1.5 ${
-                  clientModalMode === "csv"
-                    ? "bg-white text-[#1D1D1F] shadow-sm"
-                    : "text-[#6E6E73]"
-                }`}
-              >
-                <FileSpreadsheet className="w-3.5 h-3.5 text-[#2E6F40]" />
-                Import CSV / Excel
-              </button>
-            </div>
-
-            {clientModalMode === "manual" ? (
-              <form onSubmit={handleAddClient} className="space-y-3.5">
-                <input
-                  required
-                  placeholder="Client Full Name (e.g. Craig Holwill)"
-                  value={newClientForm.name}
-                  onChange={(e) =>
-                    setNewClientForm({ ...newClientForm, name: e.target.value })
-                  }
-                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
-                />
-                <input
-                  placeholder="Property / Street Address (e.g. 2 Plane St)"
-                  value={newClientForm.address}
-                  onChange={(e) =>
-                    setNewClientForm({ ...newClientForm, address: e.target.value })
-                  }
-                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
-                />
-                <div className="grid grid-cols-2 gap-2.5">
-                  <input
-                    placeholder="WhatsApp (082... or 2782...)"
-                    value={newClientForm.phone}
-                    onChange={(e) =>
-                      setNewClientForm({ ...newClientForm, phone: e.target.value })
-                    }
-                    className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
-                  />
-                  <input
-                    type="email"
-                    placeholder="Email Address"
-                    value={newClientForm.email}
-                    onChange={(e) =>
-                      setNewClientForm({ ...newClientForm, email: e.target.value })
-                    }
-                    className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
-                  />
-                </div>
-                <div className="grid grid-cols-2 gap-2.5">
-                  <input
-                    required
-                    type="number"
-                    placeholder="Amount (R)"
-                    value={newClientForm.expectedAmount}
-                    onChange={(e) =>
-                      setNewClientForm({
-                        ...newClientForm,
-                        expectedAmount: e.target.value,
-                      })
-                    }
-                    className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
-                  />
-                  <select
-                    value={newClientForm.serviceType}
-                    onChange={(e) =>
-                      setNewClientForm({
-                        ...newClientForm,
-                        serviceType: e.target.value as "Monthly" | "Ad-Hoc",
-                      })
-                    }
-                    className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
-                  >
-                    <option value="Monthly">Monthly Contract</option>
-                    <option value="Ad-Hoc">Ad-Hoc / Once-Off</option>
-                  </select>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="w-full bg-[#1D1D1F] disabled:opacity-50 text-white py-3 rounded-full font-semibold text-sm"
-                >
-                  {saving ? "Saving..." : "Save to Unpaid List"}
-                </button>
-              </form>
-            ) : (
-              <div className="space-y-3.5">
-                <div className="bg-[#F5F5F7] rounded-2xl p-4 border border-dashed border-black/[0.15] text-center space-y-2.5">
-                  <Upload className="w-6 h-6 text-[#0071E3] mx-auto" />
-                  <div>
-                    <p className="text-xs font-semibold text-[#1D1D1F]">
-                      Upload a .CSV or .XLSX file from QuickBooks, Google Sheets, or
-                      Excel
-                    </p>
-                    <p className="text-[11px] text-[#6E6E73] mt-0.5">
-                      Automatically reads Name, Address, Phone, Email, Payment Amounts &amp;
-                      Dates.
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                    <label className="cursor-pointer px-4 py-2 rounded-full bg-[#0071E3] text-white text-xs font-semibold hover:opacity-90 transition">
-                      {csvFileName ? "Choose Different File" : "Select CSV or Excel File"}
-                      <input
-                        type="file"
-                        accept=".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                        className="hidden"
-                        onChange={handleCSVFileUpload}
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      onClick={handleDownloadSampleCSV}
-                      className="px-3.5 py-2 rounded-full bg-white border border-black/[0.08] text-[#1D1D1F] text-xs font-medium flex items-center gap-1 hover:bg-black/[0.03]"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      Sample CSV
-                    </button>
-                  </div>
-                </div>
-
-                {importedCandidates.length > 0 && (
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between text-xs px-1">
-                      <span className="font-semibold text-[#1D1D1F]">
-                        Found {importedCandidates.length} client(s) in {csvFileName}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={toggleSelectAllCandidates}
-                        className="text-[#0071E3] font-semibold"
-                      >
-                        {importedCandidates.every((c) => c.selected)
-                          ? "Deselect All"
-                          : "Select All"}
-                      </button>
-                    </div>
-
-                    <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
-                      {importedCandidates.map((item) => (
-                        <div
-                          key={item.tempId}
-                          onClick={() => toggleCandidateSelection(item.tempId)}
-                          className={`p-3 rounded-2xl border cursor-pointer flex items-center justify-between gap-2 transition ${
-                            item.selected
-                              ? "bg-[#0071E3]/[0.05] border-[#0071E3]/30"
-                              : "bg-[#F5F5F7]/60 border-black/[0.05] opacity-60"
-                          }`}
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            {item.selected ? (
-                              <CheckSquare className="w-4 h-4 text-[#0071E3] shrink-0" />
-                            ) : (
-                              <Square className="w-4 h-4 text-[#86868B] shrink-0" />
-                            )}
-                            <div className="truncate">
-                              <p className="text-xs font-semibold text-[#1D1D1F] truncate">
-                                {item.name}{" "}
-                                {item.address && (
-                                  <span className="font-normal text-[#0071E3]">
-                                    ({item.address})
-                                  </span>
-                                )}
-                              </p>
-                              <p className="text-[11px] text-[#6E6E73] truncate">
-                                {item.phone ? `+${item.phone}` : "No phone"} ·{" "}
-                                {item.email || "No email"}
-                              </p>
-                            </div>
-                          </div>
-
-                          <div className="text-right shrink-0">
-                            <p className="text-xs font-semibold text-[#1D1D1F] tabular-nums">
-                              R
-                              {(item.status === "paid"
-                                ? item.amountPaid
-                                : item.expectedAmount
-                              ).toLocaleString()}
-                            </p>
-                            <span
-                              className={`text-[10px] font-semibold ${
-                                item.status === "paid"
-                                  ? "text-[#248A3D]"
-                                  : "text-[#B25000]"
-                              }`}
-                            >
-                              {item.status === "paid" ? "Paid" : "Unpaid"} ·{" "}
-                              {item.serviceType}
-                            </span>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={handleConfirmCSVImport}
-                      disabled={selectedImportCount === 0 || saving}
-                      className="w-full bg-[#2E6F40] disabled:opacity-40 text-white py-3 rounded-full font-semibold text-sm hover:opacity-90 transition"
-                    >
-                      {saving
-                        ? "Importing..."
-                        : `Import ${selectedImportCount} Selected Client(s)`}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ADD FLEXIBLE REMINDER MODAL */}
-      {showAddReminderModal && (
-        <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
-          <form
-            onSubmit={handleAddReminder}
-            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-3.5 border border-black/[0.08] shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="font-semibold text-lg text-[#1D1D1F]">New Reminder</h3>
-              <button
-                type="button"
-                onClick={() => setShowAddReminderModal(false)}
-                className="p-1 rounded-full hover:bg-[#F5F5F7]"
-              >
-                <X className="w-5 h-5 text-[#6E6E73]" />
-              </button>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                What do you want to be reminded about?
-              </label>
-              <input
-                required
-                placeholder="e.g. Workshop Rent, Bakkie Service, Renew License"
-                value={newReminderForm.title}
-                onChange={(e) =>
-                  setNewReminderForm({ ...newReminderForm, title: e.target.value })
-                }
-                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm focus:bg-white focus:border-[#0071E3] focus:outline-none"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5">
-              <div>
-                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                  Reminder Type
-                </label>
-                <select
-                  value={newReminderForm.reminderType}
-                  onChange={(e) =>
-                    setNewReminderForm({
-                      ...newReminderForm,
-                      reminderType: e.target.value as ReminderItem["reminderType"],
-                    })
-                  }
-                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-2.5 text-xs font-medium focus:outline-none"
-                >
-                  <option value="Bill / Expense">Bill / Expense (Logs R)</option>
-                  <option value="Task / Admin">General Task (No Cost)</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                  How Often?
-                </label>
-                <select
-                  value={newReminderForm.frequency}
-                  onChange={(e) =>
-                    setNewReminderForm({
-                      ...newReminderForm,
-                      frequency: e.target.value as ReminderFrequency,
-                    })
-                  }
-                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-2.5 text-xs font-medium focus:outline-none"
-                >
-                  <option value="Once-Off">Once-Off</option>
-                  <option value="Weekly">Weekly</option>
-                  <option value="Fortnightly">Every 2 Weeks</option>
-                  <option value="Monthly">Monthly</option>
-                  <option value="Quarterly">Every 3 Months (Quarterly)</option>
-                  <option value="Every 6 Months">Every 6 Months</option>
-                  <option value="Yearly">Yearly</option>
-                  <option value="Custom Days">Custom (Every X Days)</option>
-                </select>
-              </div>
-            </div>
-
-            {newReminderForm.frequency === "Custom Days" && (
-              <div>
-                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                  Repeat Every How Many Days?
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  value={newReminderForm.customDays}
-                  onChange={(e) =>
-                    setNewReminderForm({
-                      ...newReminderForm,
-                      customDays: Number(e.target.value),
-                    })
-                  }
-                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-sm"
-                />
-              </div>
-            )}
-
-            {newReminderForm.reminderType === "Bill / Expense" && (
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                    Amount (R)
-                  </label>
-                  <input
-                    type="number"
-                    placeholder="0"
-                    value={newReminderForm.amount}
-                    onChange={(e) =>
-                      setNewReminderForm({ ...newReminderForm, amount: e.target.value })
-                    }
-                    className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                    Expense Category
-                  </label>
-                  <select
-                    value={newReminderForm.category}
-                    onChange={(e) =>
-                      setNewReminderForm({
-                        ...newReminderForm,
-                        category: e.target.value,
-                      })
-                    }
-                    className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-2 text-xs"
-                  >
-                    {expenseCategories.map((cat) => (
-                      <option key={cat} value={cat}>
-                        {cat}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            )}
-
-            <div className="grid grid-cols-2 gap-2.5">
-              <div>
-                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                  Due Date
-                </label>
-                <input
-                  required
-                  type="date"
-                  value={newReminderForm.dueDate}
-                  onChange={(e) =>
-                    setNewReminderForm({ ...newReminderForm, dueDate: e.target.value })
-                  }
-                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-2 text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                  Pop Up Days Before
-                </label>
-                <select
-                  value={newReminderForm.leadDays}
-                  onChange={(e) =>
-                    setNewReminderForm({
-                      ...newReminderForm,
-                      leadDays: Number(e.target.value),
-                    })
-                  }
-                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-2 text-xs"
-                >
-                  <option value={0}>On the due date</option>
-                  <option value={2}>2 days before</option>
-                  <option value={3}>3 days before</option>
-                  <option value={5}>5 days before</option>
-                  <option value={7}>7 days before</option>
-                </select>
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              disabled={saving}
-              className="w-full bg-[#0071E3] disabled:opacity-50 text-white py-3 rounded-full font-semibold text-sm hover:opacity-90 transition mt-2"
-            >
-              {saving ? "Saving..." : "Save Reminder"}
-            </button>
-          </form>
-        </div>
-      )}
-
-      {/* NEW COMPANY MODAL */}
+      {/* MODAL: ADD NEW CLIENT COMPANY */}
       {showNewCompanyModal && (
         <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
           <form
@@ -5113,7 +6668,7 @@ export default function BusinessTrackerApp({
             className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 border border-black/[0.08] shadow-2xl"
           >
             <div className="flex items-center justify-between">
-              <h3 className="font-semibold text-lg">New Company Workspace</h3>
+              <h3 className="font-semibold text-lg">Add New Client Company</h3>
               <button
                 type="button"
                 onClick={() => setShowNewCompanyModal(false)}
@@ -5125,11 +6680,11 @@ export default function BusinessTrackerApp({
 
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                Company Name
+                Company / Business Name
               </label>
               <input
                 required
-                placeholder="e.g. GreenScape Landscaping"
+                placeholder="e.g. Greenleaf Pool Maintenance"
                 value={newCompanyForm.name}
                 onChange={(e) =>
                   setNewCompanyForm({ ...newCompanyForm, name: e.target.value })
@@ -5179,22 +6734,20 @@ export default function BusinessTrackerApp({
             <button
               type="submit"
               disabled={saving}
-              className="w-full bg-[#1D1D1F] disabled:opacity-50 text-white py-3 rounded-full font-semibold text-sm"
+              className="w-full bg-[#2E6F40] disabled:opacity-50 text-white py-3 rounded-full font-semibold text-sm hover:opacity-90 transition"
             >
-              {saving ? "Creating..." : "Create Workspace"}
+              {saving ? "Creating..." : "Create Company Workspace"}
             </button>
           </form>
         </div>
       )}
 
-      {/* MONTH ROLLOVER MODAL */}
+      {/* MODAL: COPY / ROLL OVER MONTH */}
       {showRolloverModal && (
         <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 border border-black/[0.08] shadow-2xl">
             <div className="flex items-center justify-between">
-              <h3 className="font-semibold text-lg text-[#1D1D1F]">
-                Roll Over From {formatMonthLabel(selectedMonth)}
-              </h3>
+              <h3 className="font-semibold text-lg">Copy / Roll Over Month</h3>
               <button
                 onClick={() => setShowRolloverModal(false)}
                 className="p-1 rounded-full hover:bg-[#F5F5F7]"
@@ -5203,122 +6756,282 @@ export default function BusinessTrackerApp({
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => setRolloverTargetMonth(getPreviousMonth(selectedMonth))}
-                className={`py-2.5 px-3 rounded-2xl text-xs font-semibold border transition text-left ${
-                  rolloverTargetMonth === getPreviousMonth(selectedMonth)
-                    ? "bg-[#1D1D1F] text-white border-[#1D1D1F]"
-                    : "bg-[#F5F5F7] text-[#1D1D1F] border-black/[0.06] hover:bg-[#E8E8ED]"
-                }`}
-              >
-                <span className="block text-[10px] opacity-70">← Previous Month</span>
-                {formatMonthLabel(getPreviousMonth(selectedMonth))}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setRolloverTargetMonth(getNextMonth(selectedMonth))}
-                className={`py-2.5 px-3 rounded-2xl text-xs font-semibold border transition text-left ${
-                  rolloverTargetMonth === getNextMonth(selectedMonth)
-                    ? "bg-[#2E6F40] text-white border-[#2E6F40]"
-                    : "bg-[#F5F5F7] text-[#1D1D1F] border-black/[0.06] hover:bg-[#E8E8ED]"
-                }`}
-              >
-                <span className="block text-[10px] opacity-70">Next Month →</span>
-                {formatMonthLabel(getNextMonth(selectedMonth))}
-              </button>
-            </div>
-
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                Or Pick Any Target Month
+                Target Month (Forward or Backward)
               </label>
               <input
                 type="month"
                 value={rolloverTargetMonth}
                 onChange={(e) => setRolloverTargetMonth(e.target.value)}
-                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-sm"
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm font-medium"
               />
             </div>
 
-            <div className="bg-[#F5F5F7] rounded-2xl p-4 text-xs space-y-2 text-[#6E6E73]">
-              {rolloverTargetMonth < selectedMonth ? (
-                <>
-                  <p>
-                    <strong className="text-[#1D1D1F]">
-                      Backward Copy ({formatMonthLabel(selectedMonth)} →{" "}
-                      {formatMonthLabel(rolloverTargetMonth)}):
-                    </strong>{" "}
-                    Copies all {monthClients.length} clients into{" "}
-                    <strong className="text-[#1D1D1F]">
-                      {formatMonthLabel(rolloverTargetMonth)}
-                    </strong>{" "}
-                    as <strong>Unpaid</strong> at their base rate so you can
-                    record historical payments.
-                  </p>
-                  <p>
-                    <strong className="text-[#1D1D1F]">Duplicate Protection:</strong>{" "}
-                    Any client already listed in{" "}
-                    {formatMonthLabel(rolloverTargetMonth)} is automatically skipped.
-                  </p>
-                </>
-              ) : (
-                <>
-                  <p>
-                    <strong className="text-[#1D1D1F]">
-                      1. Archive Current Month:
-                    </strong>{" "}
-                    All {paidClients.length} paid receipts and {monthExpenses.length}{" "}
-                    expenses stay archived under {formatMonthLabel(selectedMonth)}.
-                  </p>
-                  <p>
-                    <strong className="text-[#1D1D1F]">
-                      2. Renew &amp; Carry Forward:
-                    </strong>{" "}
-                    Monthly contracts renew in{" "}
-                    <strong className="text-[#1D1D1F]">
-                      {formatMonthLabel(rolloverTargetMonth)}
-                    </strong>
-                    , unpaid balances carry forward, and advance credits deduct
-                    automatically.
-                  </p>
-                </>
-              )}
+            {rolloverTargetMonth && rolloverTargetMonth < selectedMonth ? (
+              <p className="text-xs text-[#6E6E73] leading-relaxed">
+                Copying backward from{" "}
+                <strong>{formatMonthLabel(selectedMonth)}</strong> into{" "}
+                <strong>{formatMonthLabel(rolloverTargetMonth)}</strong> will
+                populate <strong>{monthlyContracts.length} monthly client(s)</strong>{" "}
+                as Unpaid at their base rate so you can capture historical payments
+                without duplicating existing entries.
+              </p>
+            ) : (
+              <p className="text-xs text-[#6E6E73] leading-relaxed">
+                Rolling forward from{" "}
+                <strong>{formatMonthLabel(selectedMonth)}</strong> into{" "}
+                <strong>
+                  {formatMonthLabel(
+                    rolloverTargetMonth || getNextMonth(selectedMonth)
+                  )}
+                </strong>{" "}
+                carries forward <strong>{monthlyContracts.length} monthly</strong>{" "}
+                clients (Ad-Hoc clients are excluded since they have no monthly
+                obligation), adds unpaid balances onto next month&apos;s expected
+                fee, and skips any duplicate clients already present.
+              </p>
+            )}
+
+            <div className="bg-[#F5F5F7] rounded-2xl p-3.5 space-y-1.5 text-xs">
+              <div className="flex justify-between">
+                <span className="text-[#6E6E73]">
+                  Unpaid monthly clients carrying arrears:
+                </span>
+                <span className="font-semibold text-[#C93400]">
+                  {unpaidMonthlyClients.length}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[#6E6E73]">
+                  Paid monthly clients starting fresh:
+                </span>
+                <span className="font-semibold text-[#248A3D]">
+                  {paidMonthlyClients.length}
+                </span>
+              </div>
             </div>
 
             <div className="flex gap-2">
               <button
                 onClick={() => setShowRolloverModal(false)}
-                className="flex-1 py-2.5 rounded-full bg-[#F5F5F7] text-xs font-semibold text-[#1D1D1F]"
+                className="flex-1 py-2.5 rounded-full bg-[#F5F5F7] text-xs font-semibold"
               >
                 Cancel
               </button>
               <button
+                disabled={saving || !rolloverTargetMonth}
                 onClick={handleCloseAndRolloverMonth}
-                disabled={
-                  saving ||
-                  !rolloverTargetMonth ||
-                  rolloverTargetMonth === selectedMonth
-                }
                 className="flex-1 py-2.5 rounded-full bg-[#2E6F40] disabled:opacity-50 text-white text-xs font-semibold"
               >
                 {saving
-                  ? "Copying Clients..."
-                  : `Roll Over to ${formatMonthLabel(rolloverTargetMonth)}`}
+                  ? "Copying..."
+                  : `Copy to ${formatMonthLabel(
+                      rolloverTargetMonth || getNextMonth(selectedMonth)
+                    )}`}
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* MODAL: MARK CLIENT PAID */}
+      {/* MODAL: ADD REMINDER */}
+      {showAddReminderModal && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
+          <form
+            onSubmit={handleAddReminder}
+            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-3.5 border border-black/[0.08] shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-semibold text-lg">New Reminder</h3>
+              <button
+                type="button"
+                onClick={() => setShowAddReminderModal(false)}
+                className="p-1 rounded-full hover:bg-[#F5F5F7]"
+              >
+                <X className="w-5 h-5 text-[#6E6E73]" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              {(["Bill / Expense", "Task / Admin"] as const).map((type) => (
+                <button
+                  type="button"
+                  key={type}
+                  onClick={() =>
+                    setNewReminderForm({ ...newReminderForm, reminderType: type })
+                  }
+                  className={`py-2 rounded-full text-xs font-semibold transition ${
+                    newReminderForm.reminderType === type
+                      ? "bg-[#1D1D1F] text-white"
+                      : "bg-[#F5F5F7] text-[#1D1D1F]"
+                  }`}
+                >
+                  {type}
+                </button>
+              ))}
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Reminder Title
+              </label>
+              <input
+                required
+                placeholder="e.g. Bakkie Major Service / Workshop Rent"
+                value={newReminderForm.title}
+                onChange={(e) =>
+                  setNewReminderForm({ ...newReminderForm, title: e.target.value })
+                }
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-sm"
+              />
+            </div>
+
+            {newReminderForm.reminderType === "Bill / Expense" && (
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                    Estimated Amount (R)
+                  </label>
+                  <input
+                    type="number"
+                    placeholder="e.g. 2800"
+                    value={newReminderForm.amount}
+                    onChange={(e) =>
+                      setNewReminderForm({
+                        ...newReminderForm,
+                        amount: e.target.value,
+                      })
+                    }
+                    className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                    Category
+                  </label>
+                  <select
+                    value={newReminderForm.category}
+                    onChange={(e) =>
+                      setNewReminderForm({
+                        ...newReminderForm,
+                        category: e.target.value,
+                      })
+                    }
+                    className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-2 text-xs"
+                  >
+                    {expenseCategories.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                  Due Date
+                </label>
+                <input
+                  required
+                  type="date"
+                  value={newReminderForm.dueDate}
+                  onChange={(e) =>
+                    setNewReminderForm({
+                      ...newReminderForm,
+                      dueDate: e.target.value,
+                    })
+                  }
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                  How Often (Schedule)
+                </label>
+                <select
+                  value={newReminderForm.frequency}
+                  onChange={(e) =>
+                    setNewReminderForm({
+                      ...newReminderForm,
+                      frequency: e.target.value as ReminderFrequency,
+                    })
+                  }
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-2 text-xs"
+                >
+                  <option value="Once-Off">Once-Off</option>
+                  <option value="Weekly">Weekly</option>
+                  <option value="Fortnightly">Fortnightly</option>
+                  <option value="Monthly">Monthly</option>
+                  <option value="Quarterly">Quarterly</option>
+                  <option value="Every 6 Months">Every 6 Months</option>
+                  <option value="Yearly">Yearly</option>
+                  <option value="Custom Days">Custom Days</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                  Pop Up Days Before Due
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={60}
+                  value={newReminderForm.leadDays}
+                  onChange={(e) =>
+                    setNewReminderForm({
+                      ...newReminderForm,
+                      leadDays: Number(e.target.value),
+                    })
+                  }
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-2 text-xs"
+                />
+              </div>
+              {newReminderForm.frequency === "Custom Days" && (
+                <div>
+                  <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                    Repeat Every (Days)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={365}
+                    value={newReminderForm.customDays}
+                    onChange={(e) =>
+                      setNewReminderForm({
+                        ...newReminderForm,
+                        customDays: Number(e.target.value),
+                      })
+                    }
+                    className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-2 text-xs"
+                  />
+                </div>
+              )}
+            </div>
+
+            <button
+              type="submit"
+              disabled={saving}
+              className="w-full bg-[#0071E3] disabled:opacity-50 text-white py-3 rounded-full font-semibold text-sm hover:opacity-90 transition"
+            >
+              {saving ? "Saving..." : "Save Reminder"}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL: RECORD PAYMENT (MONTHLY CONTRACTS) */}
       {payingClient && (
         <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 border border-black/[0.08] shadow-2xl">
             <div className="flex items-center justify-between">
-              <h3 className="font-semibold text-lg">Record Payment</h3>
+              <h3 className="font-semibold text-lg">Confirm Payment</h3>
               <button
                 onClick={() => setPayingClient(null)}
                 className="p-1 rounded-full hover:bg-[#F5F5F7]"
@@ -5327,91 +7040,54 @@ export default function BusinessTrackerApp({
               </button>
             </div>
 
-            <div className="bg-[#F5F5F7] p-3.5 rounded-2xl text-sm">
-              <p className="font-semibold text-[#1D1D1F]">
+            <div className="bg-[#F5F5F7] p-4 rounded-2xl text-xs space-y-1">
+              <p className="font-semibold text-sm text-[#1D1D1F]">
                 {payingClient.name}
                 {payingClient.address ? ` (${payingClient.address})` : ""}
               </p>
-              <p className="text-xs text-[#6E6E73] mt-0.5">
-                Expected Balance: R{payingClient.expectedAmount.toLocaleString()}
+              <p className="text-[#6E6E73]">
+                Expected Amount:{" "}
+                <strong className="text-[#1D1D1F]">
+                  R{payingClient.expectedAmount.toLocaleString()}
+                </strong>
               </p>
             </div>
 
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                Actual Amount Paid Now (R)
+                Actual Amount Paid (R)
               </label>
               <input
                 type="number"
                 value={actualPaidInput}
                 onChange={(e) => setActualPaidInput(e.target.value)}
-                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-base font-semibold text-[#1D1D1F]"
-              />
-              {parseFloat(actualPaidInput) < payingClient.expectedAmount &&
-                parseFloat(actualPaidInput) > 0 && (
-                  <p className="text-xs text-[#C93400] mt-1 font-medium">
-                    R
-                    {(
-                      payingClient.expectedAmount - parseFloat(actualPaidInput)
-                    ).toLocaleString()}{" "}
-                    remaining will stay on the Unpaid list.
-                  </p>
-                )}
-              {parseFloat(actualPaidInput) > payingClient.expectedAmount && (
-                <p className="text-xs text-[#248A3D] mt-1 font-medium">
-                  +R
-                  {(
-                    parseFloat(actualPaidInput) - payingClient.expectedAmount
-                  ).toLocaleString()}{" "}
-                  advance credit will apply to next month.
-                </p>
-              )}
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                Allocation
-              </label>
-              <select
-                value={allocationType}
-                onChange={(e) =>
-                  setAllocationType(e.target.value as PaymentAllocation)
-                }
-                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
-              >
-                <option value="Full Balance">Current Month Full Balance</option>
-                <option value="Partial / Arrears">
-                  Previous Work / Arrears Settlement
-                </option>
-                <option value="Advance Credit">
-                  Advance Payment for Future Work
-                </option>
-              </select>
-              <input
-                placeholder="Optional note (e.g. Nov arrears + Dec)"
-                value={paymentNoteInput}
-                onChange={(e) => setPaymentNoteInput(e.target.value)}
-                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-xs mt-2"
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-base font-semibold tabular-nums"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                Payment Method
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1.5">
+                How Should This Payment Be Allocated?
               </label>
               <div className="grid grid-cols-3 gap-2">
-                {(["EFT", "eWallet", "Cash"] as PaymentMethod[]).map((method) => (
+                {(
+                  [
+                    "Full Balance",
+                    "Partial / Arrears",
+                    "Advance Credit",
+                  ] as PaymentAllocation[]
+                ).map((alloc) => (
                   <button
-                    key={method}
+                    key={alloc}
                     type="button"
-                    onClick={() => setPaymentMethod(method)}
-                    className={`py-2 rounded-full text-xs font-semibold transition ${
-                      paymentMethod === method
+                    onClick={() => setAllocationType(alloc)}
+                    className={`py-2 px-2 rounded-full text-[11px] font-semibold transition ${
+                      allocationType === alloc
                         ? "bg-[#1D1D1F] text-white"
-                        : "bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]"
+                        : "bg-[#F5F5F7] text-[#1D1D1F]"
                     }`}
                   >
-                    {method}
+                    {alloc}
                   </button>
                 ))}
               </div>
@@ -5419,23 +7095,382 @@ export default function BusinessTrackerApp({
 
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">
-                Payment Date
+                Note (Optional)
               </label>
               <input
-                type="date"
-                value={paymentDate}
-                onChange={(e) => setPaymentDate(e.target.value)}
-                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-sm"
+                placeholder="e.g. Paid half now, balance on Friday"
+                value={paymentNoteInput}
+                onChange={(e) => setPaymentNoteInput(e.target.value)}
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2 text-xs"
               />
             </div>
 
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                  Payment Method
+                </label>
+                <div className="flex gap-1.5">
+                  {PAYMENT_METHODS.map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setPaymentMethod(m)}
+                      className={`flex-1 py-2 rounded-full text-xs font-semibold transition ${
+                        paymentMethod === m
+                          ? "bg-[#2E6F40] text-white"
+                          : "bg-[#F5F5F7] text-[#1D1D1F]"
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                  Date Paid
+                </label>
+                <input
+                  type="date"
+                  value={paymentDate}
+                  onChange={(e) => setPaymentDate(e.target.value)}
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3 py-1.5 text-xs"
+                />
+              </div>
+            </div>
+
             <button
-              onClick={handleConfirmPayment}
               disabled={saving}
+              onClick={handleConfirmPayment}
               className="w-full bg-[#2E6F40] disabled:opacity-50 text-white py-3 rounded-full font-semibold text-sm hover:opacity-90 transition"
             >
-              {saving ? "Recording..." : "Confirm Payment"}
+              {saving ? "Saving..." : "Save Payment"}
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: ADD CLIENT (MANUAL OR CSV / EXCEL IMPORT) */}
+      {showAddClientModal && (
+        <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-3xl max-w-2xl w-full p-6 space-y-4 border border-black/[0.08] shadow-2xl max-h-[92vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h3 className="font-semibold text-lg">Add Clients</h3>
+              <button
+                type="button"
+                onClick={() => setShowAddClientModal(false)}
+                className="p-1 rounded-full hover:bg-[#F5F5F7]"
+              >
+                <X className="w-5 h-5 text-[#6E6E73]" />
+              </button>
+            </div>
+
+            <div className="inline-flex p-1 rounded-full bg-[#F5F5F7] border border-black/[0.05]">
+              <button
+                type="button"
+                onClick={() => setClientModalMode("manual")}
+                className={`px-4 py-1.5 rounded-full text-xs font-semibold transition ${
+                  clientModalMode === "manual"
+                    ? "bg-white text-[#1D1D1F] shadow-sm"
+                    : "text-[#6E6E73]"
+                }`}
+              >
+                Single Client (Manual)
+              </button>
+              <button
+                type="button"
+                onClick={() => setClientModalMode("csv")}
+                className={`px-4 py-1.5 rounded-full text-xs font-semibold transition flex items-center gap-1.5 ${
+                  clientModalMode === "csv"
+                    ? "bg-white text-[#1D1D1F] shadow-sm"
+                    : "text-[#6E6E73]"
+                }`}
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-[#2E6F40]" />
+                Bulk Import CSV / Excel
+              </button>
+            </div>
+
+            {clientModalMode === "manual" ? (
+              <form onSubmit={handleAddClient} className="space-y-3">
+                <div className="grid grid-cols-2 gap-2">
+                  {(["Monthly", "Ad-Hoc"] as const).map((stype) => (
+                    <button
+                      type="button"
+                      key={stype}
+                      onClick={() =>
+                        setNewClientForm({ ...newClientForm, serviceType: stype })
+                      }
+                      className={`py-2 rounded-full text-xs font-semibold transition ${
+                        newClientForm.serviceType === stype
+                          ? "bg-[#1D1D1F] text-white"
+                          : "bg-[#F5F5F7] text-[#1D1D1F]"
+                      }`}
+                    >
+                      {stype === "Monthly"
+                        ? "Monthly Contract"
+                        : "Ad-Hoc (Once-Off Jobs)"}
+                    </button>
+                  ))}
+                </div>
+
+                <input
+                  required
+                  placeholder="Client Full Name (e.g. Mrs. T. Mokoena)"
+                  value={newClientForm.name}
+                  onChange={(e) =>
+                    setNewClientForm({ ...newClientForm, name: e.target.value })
+                  }
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+                />
+                <input
+                  placeholder="Property / Street Address (e.g. 14 Acacia Ave)"
+                  value={newClientForm.address}
+                  onChange={(e) =>
+                    setNewClientForm({ ...newClientForm, address: e.target.value })
+                  }
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+                />
+                <input
+                  placeholder="Phone / WhatsApp (e.g. 082 555 0101)"
+                  value={newClientForm.phone}
+                  onChange={(e) =>
+                    setNewClientForm({ ...newClientForm, phone: e.target.value })
+                  }
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+                />
+                <input
+                  type="email"
+                  placeholder="Email Address (Optional)"
+                  value={newClientForm.email}
+                  onChange={(e) =>
+                    setNewClientForm({ ...newClientForm, email: e.target.value })
+                  }
+                  className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+                />
+
+                {newClientForm.serviceType === "Monthly" ? (
+                  <div className="grid grid-cols-2 gap-3">
+                    <input
+                      required
+                      type="number"
+                      placeholder="Monthly Rate (R)"
+                      value={newClientForm.expectedAmount}
+                      onChange={(e) =>
+                        setNewClientForm({
+                          ...newClientForm,
+                          expectedAmount: e.target.value,
+                        })
+                      }
+                      className="bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+                    />
+                    <select
+                      value={newClientForm.preferredContact}
+                      onChange={(e) =>
+                        setNewClientForm({
+                          ...newClientForm,
+                          preferredContact: e.target.value as ContactChannel,
+                        })
+                      }
+                      className="bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+                    >
+                      <option value="WhatsApp">WhatsApp</option>
+                      <option value="Email">Email</option>
+                    </select>
+                  </div>
+                ) : (
+                  <div className="bg-[#F5F5F7] rounded-2xl p-3.5 space-y-2.5">
+                    <p className="text-[11px] font-semibold text-[#1D1D1F]">
+                      First Job / Quote (Optional — you can add more jobs later)
+                    </p>
+                    <input
+                      placeholder="Job Description (e.g. Garden cleanup / Rubble)"
+                      value={newClientForm.firstJobDescription}
+                      onChange={(e) =>
+                        setNewClientForm({
+                          ...newClientForm,
+                          firstJobDescription: e.target.value,
+                        })
+                      }
+                      className="w-full bg-white border border-black/[0.06] rounded-xl px-3 py-2 text-xs"
+                    />
+                    <div className="grid grid-cols-3 gap-2">
+                      <input
+                        type="number"
+                        placeholder="Quote (R)"
+                        value={newClientForm.expectedAmount}
+                        onChange={(e) =>
+                          setNewClientForm({
+                            ...newClientForm,
+                            expectedAmount: e.target.value,
+                          })
+                        }
+                        className="bg-white border border-black/[0.06] rounded-xl px-3 py-2 text-xs font-semibold"
+                      />
+                      <input
+                        type="date"
+                        value={newClientForm.firstJobDate}
+                        onChange={(e) =>
+                          setNewClientForm({
+                            ...newClientForm,
+                            firstJobDate: e.target.value,
+                          })
+                        }
+                        className="bg-white border border-black/[0.06] rounded-xl px-2.5 py-2 text-xs"
+                      />
+                      <select
+                        value={newClientForm.firstJobStatus}
+                        onChange={(e) =>
+                          setNewClientForm({
+                            ...newClientForm,
+                            firstJobStatus: e.target.value as AdHocJobStatus,
+                          })
+                        }
+                        className="bg-white border border-black/[0.06] rounded-xl px-2.5 py-2 text-xs font-semibold"
+                      >
+                        <option value="Quoted">Quoted</option>
+                        <option value="Unpaid">Unpaid</option>
+                        <option value="Paid">Paid</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="w-full bg-[#1D1D1F] disabled:opacity-50 text-white py-3 rounded-full font-semibold text-sm"
+                >
+                  {saving ? "Saving..." : "Save Client"}
+                </button>
+              </form>
+            ) : (
+              <div className="space-y-4">
+                <div className="bg-[#F5F5F7] rounded-2xl p-4 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-medium text-[#1D1D1F]">
+                      Upload your Google Sheets CSV or Excel (.xlsx) client export
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleDownloadSampleCSV}
+                      className="text-xs font-semibold text-[#0071E3] hover:underline flex items-center gap-1"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download Sample CSV
+                    </button>
+                  </div>
+
+                  <label className="cursor-pointer border-2 border-dashed border-black/[0.15] hover:border-[#0071E3] bg-white rounded-2xl p-5 flex flex-col items-center justify-center text-center transition">
+                    <Upload className="w-6 h-6 text-[#0071E3] mb-1.5" />
+                    <span className="text-xs font-semibold text-[#1D1D1F]">
+                      {csvFileName
+                        ? `Loaded: ${csvFileName}`
+                        : "Choose .CSV or .XLSX file from your device"}
+                    </span>
+                    <span className="text-[11px] text-[#86868B] mt-0.5">
+                      Supports your exact Google Sheets columns (Name, Property /
+                      Address, Phone, Email, Payment Method, 1st &amp; 2nd Payment
+                      Amounts &amp; Dates)
+                    </span>
+                    <input
+                      type="file"
+                      accept=".csv,.xlsx,.xls,text/csv"
+                      onChange={handleCSVFileUpload}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                {importedCandidates.length > 0 && (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-[#1D1D1F]">
+                        Preview ({selectedImportCount} of {importedCandidates.length}{" "}
+                        selected)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={toggleSelectAllCandidates}
+                        className="text-xs font-semibold text-[#0071E3] hover:underline"
+                      >
+                        {importedCandidates.every((c) => c.selected)
+                          ? "Deselect All"
+                          : "Select All"}
+                      </button>
+                    </div>
+
+                    <div className="max-h-64 overflow-y-auto border border-black/[0.08] rounded-2xl divide-y divide-black/[0.05]">
+                      {importedCandidates.map((cand) => (
+                        <div
+                          key={cand.tempId}
+                          onClick={() => toggleCandidateSelection(cand.tempId)}
+                          className={`p-3 flex items-center justify-between gap-3 cursor-pointer text-xs ${
+                            cand.selected ? "bg-white" : "bg-[#F5F5F7] opacity-55"
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5">
+                            {cand.selected ? (
+                              <CheckSquare className="w-4 h-4 text-[#2E6F40] shrink-0" />
+                            ) : (
+                              <Square className="w-4 h-4 text-[#86868B] shrink-0" />
+                            )}
+                            <div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className="font-semibold text-[#1D1D1F]">
+                                  {cand.name}
+                                </p>
+                                {cand.address && (
+                                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#0071E3]/10 text-[#0071E3] font-medium">
+                                    {cand.address}
+                                  </span>
+                                )}
+                                <span
+                                  className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                                    cand.status === "paid"
+                                      ? "bg-[#34C759]/15 text-[#248A3D]"
+                                      : "bg-[#FF9500]/15 text-[#B25000]"
+                                  }`}
+                                >
+                                  {cand.status === "paid"
+                                    ? `Paid (${cand.paymentMethod || "EFT"})`
+                                    : "Unpaid"}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-[#6E6E73]">
+                                {formatDisplayPhone(cand.phone) || "No phone"} ·{" "}
+                                {cand.email || "No email"} · {cand.serviceType}
+                              </p>
+                            </div>
+                          </div>
+                          <span className="font-semibold tabular-nums text-[#1D1D1F]">
+                            R
+                            {(cand.status === "paid"
+                              ? cand.amountPaid
+                              : cand.expectedAmount
+                            ).toLocaleString()}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={saving || selectedImportCount === 0}
+                      onClick={handleConfirmCSVImport}
+                      className="w-full bg-[#2E6F40] disabled:opacity-50 text-white py-3 rounded-full font-semibold text-sm hover:opacity-90 transition"
+                    >
+                      {saving
+                        ? "Importing Clients..."
+                        : `Import ${selectedImportCount} Selected Client(s) into ${formatMonthLabel(
+                            selectedMonth
+                          )}`}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -5445,19 +7480,19 @@ export default function BusinessTrackerApp({
         <div className="fixed inset-0 bg-black/30 flex items-center justify-center p-4 z-50">
           <form
             onSubmit={handleSaveExpense}
-            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-3.5 border border-black/[0.08] shadow-2xl"
+            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-3 border border-black/[0.08] shadow-2xl"
           >
             <div className="flex items-center justify-between">
               <h3 className="font-semibold text-lg">
-                {editingExpense
-                  ? "Edit Expense"
-                  : slipFallbackText
-                  ? "Review Snapped Slip"
-                  : "Record Expense"}
+                {editingExpense ? "Edit Expense" : "Log Expense"}
               </h3>
               <button
                 type="button"
-                onClick={() => setShowAddExpenseModal(false)}
+                onClick={() => {
+                  setShowAddExpenseModal(false);
+                  setEditingExpense(null);
+                  setSlipFallbackText(null);
+                }}
                 className="p-1 rounded-full hover:bg-[#F5F5F7]"
               >
                 <X className="w-5 h-5 text-[#6E6E73]" />
@@ -5465,41 +7500,28 @@ export default function BusinessTrackerApp({
             </div>
 
             {slipFallbackText && (
-              <div className="bg-[#F5F5F7] rounded-2xl p-3.5 text-xs space-y-2">
-                <p className="font-medium text-[#6E6E73]">
-                  Slip text detected (tap to auto-fill):
+              <div className="bg-[#F5F5F7] border border-black/[0.06] rounded-2xl p-3 text-xs space-y-1">
+                <p className="font-semibold text-[#1D1D1F]">
+                  Till Slip Fallback Text
                 </p>
-                <pre className="whitespace-pre-wrap font-mono text-[11px] text-[#1D1D1F]">
+                <pre className="whitespace-pre-wrap font-mono text-[11px] text-[#6E6E73]">
                   {slipFallbackText}
                 </pre>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setNewExpenseForm({
-                        ...newExpenseForm,
-                        title: "Builders Warehouse - Trimmer Line",
-                      })
-                    }
-                    className="px-3 py-1 bg-white border border-black/[0.08] rounded-full text-[11px] font-medium"
-                  >
-                    Use Shop &amp; Item
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setNewExpenseForm({ ...newExpenseForm, amount: "345" })
-                    }
-                    className="px-3 py-1 bg-white border border-black/[0.08] rounded-full text-[11px] font-medium"
-                  >
-                    Use R345.00
-                  </button>
-                </div>
               </div>
             )}
 
-            <div>
-              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+            <input
+              required
+              placeholder="Expense Description (e.g. Nylon trimmer line)"
+              value={newExpenseForm.title}
+              onChange={(e) =>
+                setNewExpenseForm({ ...newExpenseForm, title: e.target.value })
+              }
+              className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+            />
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-[#6E6E73]">
                 Category
               </label>
               <select
@@ -5519,43 +7541,65 @@ export default function BusinessTrackerApp({
                 ))}
               </select>
 
-              <div className="flex gap-1.5 mt-2">
+              <div className="flex gap-1.5 pt-1">
                 <input
-                  placeholder="New section (e.g. Equipment Repairs)"
+                  placeholder="Or type new category name..."
                   value={newCategoryName}
                   onChange={(e) => setNewCategoryName(e.target.value)}
-                  className="flex-1 bg-[#F5F5F7] border border-black/[0.06] rounded-full px-3 py-1.5 text-xs"
+                  className="flex-1 bg-[#F5F5F7] border border-black/[0.06] rounded-xl px-3 py-1.5 text-xs"
                 />
                 <button
                   type="button"
                   onClick={handleAddCategory}
-                  className="px-3 py-1.5 bg-[#E8E8ED] rounded-full text-xs font-semibold text-[#1D1D1F]"
+                  className="px-3 py-1.5 rounded-xl bg-[#F5F5F7] hover:bg-[#E8E8ED] text-xs font-semibold"
                 >
                   + Add
                 </button>
               </div>
             </div>
 
-            <input
-              required
-              placeholder="Description (e.g. Engen Fuel Slip)"
-              value={newExpenseForm.title}
-              onChange={(e) =>
-                setNewExpenseForm({ ...newExpenseForm, title: e.target.value })
-              }
-              className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
-            />
+            <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Payment Method (EFT / eWallet / Cash)
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                {PAYMENT_METHODS.map((method) => (
+                  <button
+                    key={method}
+                    type="button"
+                    onClick={() =>
+                      setNewExpenseForm({
+                        ...newExpenseForm,
+                        paymentMethod: method,
+                      })
+                    }
+                    className={`py-2 rounded-full text-xs font-semibold transition ${
+                      newExpenseForm.paymentMethod === method
+                        ? "bg-[#1D1D1F] text-white"
+                        : "bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]"
+                    }`}
+                  >
+                    {method}
+                  </button>
+                ))}
+              </div>
+            </div>
 
-            <input
-              placeholder="Staff / Supplier Name (Optional)"
-              value={newExpenseForm.staffName}
-              onChange={(e) =>
-                setNewExpenseForm({ ...newExpenseForm, staffName: e.target.value })
-              }
-              className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
-            />
+            {newExpenseForm.category.toLowerCase().includes("staff") && (
+              <input
+                placeholder="Staff Member Name (e.g. Paul)"
+                value={newExpenseForm.staffName}
+                onChange={(e) =>
+                  setNewExpenseForm({
+                    ...newExpenseForm,
+                    staffName: e.target.value,
+                  })
+                }
+                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+              />
+            )}
 
-            <div className="grid grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-2 gap-3">
               <input
                 required
                 type="number"
@@ -5564,7 +7608,7 @@ export default function BusinessTrackerApp({
                 onChange={(e) =>
                   setNewExpenseForm({ ...newExpenseForm, amount: e.target.value })
                 }
-                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+                className="bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
               />
               <input
                 type="date"
@@ -5572,7 +7616,7 @@ export default function BusinessTrackerApp({
                 onChange={(e) =>
                   setNewExpenseForm({ ...newExpenseForm, date: e.target.value })
                 }
-                className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
+                className="bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-sm"
               />
             </div>
 
