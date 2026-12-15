@@ -1,5 +1,6 @@
 "use client";
 
+
 import BulkMessagingView from './BulkMessagingView';
 import OverviewDashboard from "./OverviewDashboard";
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
@@ -166,7 +167,18 @@ interface StaffMember {
   payCycle: PayCycle;
   paymentMethod: PaymentMethod;
   defaultWage: number;
-  paidThisCycle: boolean;
+}
+
+interface PayrollPayment {
+  staffId: string;
+  workspaceId: string;
+  billingMonth: string;
+  firstHalfPaid: boolean;
+  firstHalfPaidDate?: string;
+  secondHalfPaid: boolean;
+  secondHalfPaidDate?: string;
+  fullMonthPaid: boolean;
+  fullMonthPaidDate?: string;
 }
 
 interface ReminderItem {
@@ -267,6 +279,9 @@ const formatShortMonth = (ym: string) => {
   const date = new Date(year, month - 1, 1);
   return date.toLocaleDateString("en-ZA", { month: "short", year: "2-digit" });
 };
+
+const formatRand = (amount: number) =>
+  `R${amount.toLocaleString("en-ZA", { maximumFractionDigits: 2 })}`;
 
 const getNextMonth = (ym: string) => {
   const [year, month] = ym.split("-").map(Number);
@@ -629,6 +644,11 @@ export default function BusinessTrackerApp({
 
   const [clients, setClients] = useState<Client[]>([]);
   const [staffList, setStaffList] = useState<StaffMember[]>([]);
+  const [payrollPayments, setPayrollPayments] = useState<PayrollPayment[]>([]);
+  const [payrollPaymentLoading, setPayrollPaymentLoading] = useState(false);
+  const [payrollPaymentBusyKeys, setPayrollPaymentBusyKeys] = useState<Set<string>>(
+    () => new Set()
+  );
   const [reminders, setReminders] = useState<ReminderItem[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [expenseCategories, setExpenseCategories] =
@@ -1019,7 +1039,6 @@ export default function BusinessTrackerApp({
         payCycle: (s.pay_cycle === "Month-End" ? "Month-End" : "Fortnightly") as PayCycle,
         paymentMethod: normalizePaymentMethod(s.payment_method),
         defaultWage: Number(s.default_wage) || 0,
-        paidThisCycle: Boolean(s.paid_this_cycle),
       }))
     );
 
@@ -1082,6 +1101,58 @@ export default function BusinessTrackerApp({
       fetchWorkspaceRecords(activeWorkspaceId);
     }
   }, [activeWorkspaceId, fetchWorkspaceRecords]);
+
+  useEffect(() => {
+    let isCurrent = true;
+    setPayrollPayments([]);
+    if (!activeWorkspaceId || !selectedMonth) {
+      setPayrollPaymentLoading(false);
+      return () => {
+        isCurrent = false;
+      };
+    }
+
+    setPayrollPaymentLoading(true);
+    void supabase
+      .from("payroll_payments")
+      .select("staff_id, workspace_id, billing_month, first_half_paid, first_half_paid_date, second_half_paid, second_half_paid_date, full_month_paid, full_month_paid_date")
+      .eq("workspace_id", activeWorkspaceId)
+      .eq("billing_month", selectedMonth)
+      .then(({ data, error }) => {
+        if (!isCurrent) return;
+        if (error) {
+          setDbError(`Payroll payments: ${error.message}`);
+          setPayrollPayments([]);
+        } else {
+          setPayrollPayments(
+            (data || []).map((row) => ({
+              staffId: row.staff_id,
+              workspaceId: row.workspace_id,
+              billingMonth: row.billing_month,
+              firstHalfPaid: Boolean(row.first_half_paid),
+              firstHalfPaidDate: row.first_half_paid_date || undefined,
+              secondHalfPaid: Boolean(row.second_half_paid),
+              secondHalfPaidDate: row.second_half_paid_date || undefined,
+              fullMonthPaid: Boolean(row.full_month_paid),
+              fullMonthPaidDate: row.full_month_paid_date || undefined,
+            }))
+          );
+        }
+        setPayrollPaymentLoading(false);
+      })
+      .catch((error: unknown) => {
+        if (!isCurrent) return;
+        setDbError(
+          error instanceof Error ? error.message : "Unable to load payroll payments."
+        );
+        setPayrollPayments([]);
+        setPayrollPaymentLoading(false);
+      });
+
+    return () => {
+      isCurrent = false;
+    };
+  }, [activeWorkspaceId, selectedMonth]);
 
   const handleCompanySelectChange = (val: string) => {
     if (val === "__add_new__") {
@@ -2685,13 +2756,6 @@ export default function BusinessTrackerApp({
       )
     );
 
-    if (!isBackward) {
-      await supabase
-        .from("staff_members")
-        .update({ paid_this_cycle: false })
-        .eq("workspace_id", activeWorkspace.id);
-    }
-
     await fetchWorkspaceRecords(activeWorkspace.id);
     setSelectedMonth(targetMonth);
     setReminderWidgetMinimized(false);
@@ -3082,30 +3146,6 @@ export default function BusinessTrackerApp({
         })
         .eq("id", editingStaff.id);
 
-      if (!error && editingStaff.paidThisCycle) {
-        const labelPrefix =
-          staffForm.payCycle === "Month-End"
-            ? "Month-End Salary"
-            : "Fortnightly Wage";
-        const categoryName =
-          staffForm.payCycle === "Month-End"
-            ? "Month-End Salaries"
-            : "Fortnightly Wages";
-
-        await supabase
-          .from("expenses")
-          .update({
-            title: `${labelPrefix} - ${staffForm.name.trim()}`,
-            category: categoryName,
-            payment_method: staffForm.paymentMethod,
-            staff_name: staffForm.name.trim(),
-            amount: wage,
-          })
-          .eq("workspace_id", activeWorkspaceId)
-          .eq("staff_id", editingStaff.id)
-          .eq("billing_month", selectedMonth);
-      }
-
       setSaving(false);
       if (error) {
         setDbError(error.message);
@@ -3119,7 +3159,6 @@ export default function BusinessTrackerApp({
         pay_cycle: staffForm.payCycle,
         payment_method: staffForm.paymentMethod,
         default_wage: wage,
-        paid_this_cycle: false,
       });
 
       setSaving(false);
@@ -3138,21 +3177,29 @@ export default function BusinessTrackerApp({
     staff: StaffMember,
     newMethod: PaymentMethod
   ) => {
+    setDbError(null);
+    const { error } = await supabase
+      .from("staff_members")
+      .update({ payment_method: newMethod })
+      .eq("id", staff.id)
+      .eq("workspace_id", activeWorkspaceId);
+    if (error) {
+      setDbError(error.message);
+      return;
+    }
     setStaffList((prev) =>
       prev.map((s) => (s.id === staff.id ? { ...s, paymentMethod: newMethod } : s))
     );
-    await supabase
-      .from("staff_members")
-      .update({ payment_method: newMethod })
-      .eq("id", staff.id);
 
-    if (staff.paidThisCycle) {
-      await supabase
+    const payment = payrollPayments.find((record) => record.staffId === staff.id);
+    if (payment && (payment.firstHalfPaid || payment.secondHalfPaid || payment.fullMonthPaid)) {
+      const { error: expenseError } = await supabase
         .from("expenses")
         .update({ payment_method: newMethod })
         .eq("workspace_id", activeWorkspaceId)
         .eq("staff_id", staff.id)
         .eq("billing_month", selectedMonth);
+      if (expenseError) setDbError(expenseError.message);
       await fetchWorkspaceRecords(activeWorkspaceId);
     }
   };
@@ -3163,64 +3210,162 @@ export default function BusinessTrackerApp({
     await fetchWorkspaceRecords(activeWorkspaceId);
   };
 
-  const handleToggleStaffPaid = async (staff: StaffMember) => {
-    const isNowPaid = !staff.paidThisCycle;
-    await supabase
-      .from("staff_members")
-      .update({ paid_this_cycle: isNowPaid })
-      .eq("id", staff.id);
+  const handleToggleStaffPayrollPayment = async (
+    staff: StaffMember,
+    part: "firstHalf" | "secondHalf" | "fullMonth"
+  ) => {
+    if (!activeWorkspaceId || !selectedMonth) return;
+    const busyKey = `${staff.id}:${selectedMonth}:${part}`;
+    if (payrollPaymentBusyKeys.has(busyKey)) return;
+    setPayrollPaymentBusyKeys((current) => new Set(current).add(busyKey));
+    setDbError(null);
 
-    if (isNowPaid) {
-      const labelPrefix =
-        staff.payCycle === "Month-End" ? "Month-End Salary" : "Fortnightly Wage";
-      const categoryName =
-        staff.payCycle === "Month-End" ? "Month-End Salaries" : "Fortnightly Wages";
+    const previous = payrollPayments.find((record) => record.staffId === staff.id);
+    const next = {
+      firstHalfPaid: previous?.firstHalfPaid ?? false,
+      firstHalfPaidDate: previous?.firstHalfPaidDate ?? null,
+      secondHalfPaid: previous?.secondHalfPaid ?? false,
+      secondHalfPaidDate: previous?.secondHalfPaidDate ?? null,
+      fullMonthPaid: previous?.fullMonthPaid ?? false,
+      fullMonthPaidDate: previous?.fullMonthPaidDate ?? null,
+    };
+    const paidKey = part === "firstHalf" ? "firstHalfPaid" : part === "secondHalf" ? "secondHalfPaid" : "fullMonthPaid";
+    const dateKey = part === "firstHalf" ? "firstHalfPaidDate" : part === "secondHalf" ? "secondHalfPaidDate" : "fullMonthPaidDate";
+    const wasPaid = next[paidKey];
+    const paidDate = wasPaid ? null : getLocalTodayISO();
+    next[paidKey] = !wasPaid;
+    next[dateKey] = paidDate;
 
-      await supabase.from("expenses").insert({
-        workspace_id: activeWorkspaceId,
-        billing_month: selectedMonth,
-        title: `${labelPrefix} - ${staff.name}`,
-        category: categoryName,
-        payment_method: staff.paymentMethod,
-        staff_id: staff.id,
-        staff_name: staff.name,
-        amount: staff.defaultWage,
-        date: getLocalTodayISO(),
+    const halfAmount = staff.defaultWage / 2;
+    const amount = part === "fullMonth" ? staff.defaultWage : halfAmount;
+    const partLabel = part === "firstHalf" ? " (1st Half)" : part === "secondHalf" ? " (2nd Half)" : "";
+    const isMonthEnd = part === "fullMonth";
+    const title = `${isMonthEnd ? "Month-End Salary" : "Fortnightly Wage"} - ${staff.name}${partLabel}`;
+    const category = isMonthEnd ? "Month-End Salaries" : "Fortnightly Wages";
+    const rollbackValues = {
+      first_half_paid: previous?.firstHalfPaid ?? false,
+      first_half_paid_date: previous?.firstHalfPaidDate ?? null,
+      second_half_paid: previous?.secondHalfPaid ?? false,
+      second_half_paid_date: previous?.secondHalfPaidDate ?? null,
+      full_month_paid: previous?.fullMonthPaid ?? false,
+      full_month_paid_date: previous?.fullMonthPaidDate ?? null,
+    };
+    const upsertValues = {
+      staff_id: staff.id,
+      workspace_id: activeWorkspaceId,
+      billing_month: selectedMonth,
+      first_half_paid: next.firstHalfPaid,
+      first_half_paid_date: next.firstHalfPaidDate,
+      second_half_paid: next.secondHalfPaid,
+      second_half_paid_date: next.secondHalfPaidDate,
+      full_month_paid: next.fullMonthPaid,
+      full_month_paid_date: next.fullMonthPaidDate,
+    };
+
+    try {
+      if (wasPaid) {
+        const { error: expenseError } = await supabase
+          .from("expenses")
+          .delete()
+          .eq("workspace_id", activeWorkspaceId)
+          .eq("staff_id", staff.id)
+          .eq("billing_month", selectedMonth)
+          .eq("title", title);
+        if (expenseError) throw expenseError;
+      }
+
+      const { error: paymentError } = await supabase
+        .from("payroll_payments")
+        .upsert(upsertValues, { onConflict: "staff_id,billing_month" });
+      if (paymentError) {
+        if (wasPaid) {
+          await supabase.from("expenses").insert({
+            workspace_id: activeWorkspaceId,
+            billing_month: selectedMonth,
+            title,
+            category,
+            payment_method: staff.paymentMethod,
+            staff_id: staff.id,
+            staff_name: staff.name,
+            amount,
+            date: previous?.[dateKey] || getLocalTodayISO(),
+          });
+        }
+        throw paymentError;
+      }
+
+      if (!wasPaid) {
+        const { error: expenseError } = await supabase.from("expenses").insert({
+          workspace_id: activeWorkspaceId,
+          billing_month: selectedMonth,
+          title,
+          category,
+          payment_method: staff.paymentMethod,
+          staff_id: staff.id,
+          staff_name: staff.name,
+          amount,
+          date: paidDate || getLocalTodayISO(),
+        });
+        if (expenseError) {
+          await supabase
+            .from("payroll_payments")
+            .upsert({
+              staff_id: staff.id,
+              workspace_id: activeWorkspaceId,
+              billing_month: selectedMonth,
+              ...rollbackValues,
+            }, { onConflict: "staff_id,billing_month" });
+          throw expenseError;
+        }
+      }
+
+      setPayrollPayments((current) => {
+        const withoutCurrent = current.filter((record) => record.staffId !== staff.id);
+        return [
+          ...withoutCurrent,
+          {
+            staffId: staff.id,
+            workspaceId: activeWorkspaceId,
+            billingMonth: selectedMonth,
+            firstHalfPaid: next.firstHalfPaid,
+            firstHalfPaidDate: next.firstHalfPaidDate || undefined,
+            secondHalfPaid: next.secondHalfPaid,
+            secondHalfPaidDate: next.secondHalfPaidDate || undefined,
+            fullMonthPaid: next.fullMonthPaid,
+            fullMonthPaidDate: next.fullMonthPaidDate || undefined,
+          },
+        ];
       });
-    } else {
-      await supabase
-        .from("expenses")
-        .delete()
-        .eq("workspace_id", activeWorkspaceId)
-        .eq("staff_id", staff.id)
-        .eq("billing_month", selectedMonth);
+      await fetchWorkspaceRecords(activeWorkspaceId);
+    } catch (error) {
+      setDbError(error instanceof Error ? error.message : "Unable to save payroll payment.");
+    } finally {
+      setPayrollPaymentBusyKeys((current) => {
+        const nextKeys = new Set(current);
+        nextKeys.delete(busyKey);
+        return nextKeys;
+      });
     }
-
-    await fetchWorkspaceRecords(activeWorkspaceId);
   };
 
   const handleUpdateStaffWage = async (staffId: string, newAmount: string) => {
     const parsed = parseFloat(newAmount);
     if (isNaN(parsed) || parsed < 0) return;
 
+    setDbError(null);
+    const { error } = await supabase
+      .from("staff_members")
+      .update({ default_wage: parsed })
+      .eq("id", staffId)
+      .eq("workspace_id", activeWorkspaceId);
+
+    if (error) {
+      setDbError(error.message);
+      return;
+    }
     setStaffList((prev) =>
       prev.map((s) => (s.id === staffId ? { ...s, defaultWage: parsed } : s))
     );
-
-    await supabase
-      .from("staff_members")
-      .update({ default_wage: parsed })
-      .eq("id", staffId);
-  };
-
-  const handleResetPayrollTicks = async () => {
-    if (!activeWorkspaceId) return;
-    await supabase
-      .from("staff_members")
-      .update({ paid_this_cycle: false })
-      .eq("workspace_id", activeWorkspaceId);
-
-    setStaffList((prev) => prev.map((s) => ({ ...s, paidThisCycle: false })));
   };
 
   const openNewExpenseModal = () => {
@@ -3252,12 +3397,40 @@ export default function BusinessTrackerApp({
   };
 
   const handleDeleteExpense = async (expense: Expense) => {
-    await supabase.from("expenses").delete().eq("id", expense.id);
-    if (expense.staffId) {
-      await supabase
-        .from("staff_members")
-        .update({ paid_this_cycle: false })
-        .eq("id", expense.staffId);
+    setDbError(null);
+    const { error } = await supabase.from("expenses").delete().eq("id", expense.id);
+    if (error) {
+      setDbError(error.message);
+      return;
+    }
+    if (expense.staffId && expense.billingMonth === selectedMonth) {
+      const isFirstHalf = expense.title.endsWith("(1st Half)");
+      const isSecondHalf = expense.title.endsWith("(2nd Half)");
+      const isMonthEnd = expense.title.startsWith("Month-End Salary - ");
+      const paymentPatch = isFirstHalf
+        ? { first_half_paid: false, first_half_paid_date: null }
+        : isSecondHalf
+        ? { second_half_paid: false, second_half_paid_date: null }
+        : isMonthEnd
+        ? { full_month_paid: false, full_month_paid_date: null }
+        : null;
+      if (paymentPatch) {
+        const { error: paymentError } = await supabase
+          .from("payroll_payments")
+          .update(paymentPatch)
+          .eq("staff_id", expense.staffId)
+          .eq("workspace_id", activeWorkspaceId)
+          .eq("billing_month", expense.billingMonth);
+        if (paymentError) setDbError(paymentError.message);
+        setPayrollPayments((current) =>
+          current.map((payment) => {
+            if (payment.staffId !== expense.staffId) return payment;
+            if (isFirstHalf) return { ...payment, firstHalfPaid: false, firstHalfPaidDate: undefined };
+            if (isSecondHalf) return { ...payment, secondHalfPaid: false, secondHalfPaidDate: undefined };
+            return { ...payment, fullMonthPaid: false, fullMonthPaidDate: undefined };
+          })
+        );
+      }
     }
     await fetchWorkspaceRecords(activeWorkspaceId);
   };
@@ -5373,12 +5546,6 @@ export default function BusinessTrackerApp({
                     </div>
                     <div className="flex flex-wrap gap-2">
                       <button
-                        onClick={handleResetPayrollTicks}
-                        className="text-xs font-medium px-3 py-1.5 rounded-full border border-black/[0.08] text-[#1D1D1F] hover:bg-[#F5F5F7]"
-                      >
-                        Reset Ticks
-                      </button>
-                      <button
                         onClick={openAddStaffModal}
                         className="text-xs font-semibold px-3.5 py-1.5 rounded-full bg-[#1D1D1F] text-white flex items-center gap-1.5 hover:bg-black/85"
                       >
@@ -5425,13 +5592,31 @@ export default function BusinessTrackerApp({
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                       {displayedStaffList.map((staff) => {
                         const isDupStaff = duplicateStaffIdSet.has(staff.id);
+                        const payment = payrollPayments.find(
+                          (record) => record.staffId === staff.id
+                        );
+                        const firstHalfPaid = payment?.firstHalfPaid ?? false;
+                        const secondHalfPaid = payment?.secondHalfPaid ?? false;
+                        const fullMonthPaid = payment?.fullMonthPaid ?? false;
+                        const halfAmount = staff.defaultWage / 2;
+                        const paidAmount = staff.payCycle === "Month-End"
+                          ? (fullMonthPaid ? staff.defaultWage : 0)
+                          : (firstHalfPaid ? halfAmount : 0) + (secondHalfPaid ? halfAmount : 0);
+                        const fullyPaid = staff.payCycle === "Month-End"
+                          ? fullMonthPaid
+                          : firstHalfPaid && secondHalfPaid;
+                        const progressLabel = fullyPaid
+                          ? `Fully Paid (${formatRand(paidAmount)} / ${formatRand(staff.defaultWage)})`
+                          : paidAmount > 0
+                          ? `1st Half Paid (${formatRand(paidAmount)} / ${formatRand(staff.defaultWage)})`
+                          : `Unpaid (${formatRand(0)} / ${formatRand(staff.defaultWage)})`;
                         return (
                           <div
                             key={staff.id}
                             className={`p-4 rounded-2xl border flex flex-col justify-between gap-3 transition ${
                               isDupStaff
                                 ? "bg-[#FFF5F5] border-[#FF3B30]/40"
-                                : staff.paidThisCycle
+                                : fullyPaid
                                 ? "bg-[#34C759]/[0.06] border-[#34C759]/25"
                                 : "bg-[#F5F5F7]/70 border-black/[0.05]"
                             }`}
@@ -5510,32 +5695,48 @@ export default function BusinessTrackerApp({
                                   onChange={(e) =>
                                     handleUpdateStaffWage(staff.id, e.target.value)
                                   }
-                                  disabled={staff.paidThisCycle}
                                   className="w-24 bg-white border border-black/[0.08] rounded-lg px-2 py-1 text-xs font-semibold tabular-nums"
                                 />
                               </div>
-
-                              <button
-                                onClick={() => handleToggleStaffPaid(staff)}
-                                className={`px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 transition ${
-                                  staff.paidThisCycle
-                                    ? "bg-[#2E6F40] text-white"
-                                    : "bg-white border border-black/[0.08] text-[#1D1D1F] hover:bg-[#F5F5F7]"
-                                }`}
-                              >
-                                {staff.paidThisCycle ? (
-                                  <>
-                                    <CheckSquare className="w-3.5 h-3.5" />
-                                    Paid ({staff.paymentMethod})
-                                  </>
-                                ) : (
-                                  <>
-                                    <Square className="w-3.5 h-3.5" />
-                                    Pay
-                                  </>
-                                )}
-                              </button>
+                              <span className={`rounded-full px-2.5 py-1 text-[10px] font-semibold ${fullyPaid ? "bg-[#34C759]/15 text-[#2E6F40]" : paidAmount > 0 ? "bg-[#FF9500]/15 text-[#B25000]" : "bg-white text-[#6E6E73] border border-black/[0.06]"}`}>
+                                {progressLabel}
+                              </span>
                             </div>
+
+                            {staff.payCycle === "Fortnightly" ? (
+                              <div className="grid grid-cols-2 gap-2">
+                                {([
+                                  ["firstHalf", "1st Half (15th)", firstHalfPaid, payment?.firstHalfPaidDate],
+                                  ["secondHalf", "2nd Half (Month-End)", secondHalfPaid, payment?.secondHalfPaidDate],
+                                ] as const).map(([part, label, paid, paidDate]) => {
+                                  const busy = payrollPaymentBusyKeys.has(`${staff.id}:${selectedMonth}:${part}`);
+                                  return (
+                                    <button
+                                      key={part}
+                                      type="button"
+                                      disabled={payrollPaymentLoading || busy}
+                                      onClick={() => handleToggleStaffPayrollPayment(staff, part)}
+                                      className={`flex flex-col items-center rounded-xl border px-2 py-2 text-[10px] font-semibold transition disabled:cursor-wait disabled:opacity-60 ${paid ? "border-[#2E6F40]/20 bg-[#2E6F40] text-white" : "border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-[#F5F5F7]"}`}
+                                    >
+                                      <span>{busy ? "Saving…" : `${label} · ${formatRand(halfAmount)}`}</span>
+                                      <span className={`mt-0.5 text-[9px] ${paid ? "text-white/75" : "text-[#86868B]"}`}>
+                                        {paid ? `Paid${paidDate ? ` · ${paidDate}` : ""} (${staff.paymentMethod})` : "Mark paid"}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={payrollPaymentLoading || payrollPaymentBusyKeys.has(`${staff.id}:${selectedMonth}:fullMonth`)}
+                                onClick={() => handleToggleStaffPayrollPayment(staff, "fullMonth")}
+                                className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition disabled:cursor-wait disabled:opacity-60 ${fullMonthPaid ? "border-[#2E6F40]/20 bg-[#2E6F40] text-white" : "border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-[#F5F5F7]"}`}
+                              >
+                                {payrollPaymentBusyKeys.has(`${staff.id}:${selectedMonth}:fullMonth`) ? "Saving…" : `${fullMonthPaid ? "Paid" : "Pay Month-End"} — ${formatRand(staff.defaultWage)}`}
+                                {fullMonthPaid && payment?.fullMonthPaidDate ? ` · ${payment.fullMonthPaidDate}` : ""}
+                              </button>
+                            )}
                           </div>
                         );
                       })}
