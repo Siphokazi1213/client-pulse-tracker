@@ -3822,31 +3822,11 @@ export default function BusinessTrackerApp({
 
   if (loadingWorkspaces) {
     return (
-      <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-[#F5F5F7] flex flex-col items-center justify-center p-6 text-[#1D1D1F]">
+      <div className="min-h-screen bg-[#F5F5F7] flex flex-col items-center justify-center p-6 text-[#1D1D1F]">
         <Loader2 className="w-7 h-7 animate-spin text-[#1D1D1F] mb-3" />
         <p className="text-sm font-medium text-[#6E6E73]">
           Loading your company workspaces...
         </p>
-        <button
-          type="button"
-          onClick={() => setReminderWidgetMinimized((prev) => !prev)}
-          title="Show or hide reminders"
-          className="relative z-50 hidden sm:flex p-2 rounded-full border border-black/[0.08] bg-white hover:bg-[#F5F5F7] transition"
-        >
-          <Bell className="w-4 h-4 text-[#1D1D1F]" />
-          {totalPendingReminders > 0 && (
-            <span className="absolute -top-1 -right-1 bg-[#FF3B30] text-white text-[10px] font-bold w-4 h-4 rounded-full flex items-center justify-center">
-              {totalPendingReminders}
-            </span>
-          )}
-        </button>
-
-        
-        
-
-        
-
-        
       </div>
     );
   }
@@ -4002,10 +3982,10 @@ export default function BusinessTrackerApp({
   const duplicateExpenseIdSet = new Set(duplicateExpenseIds);
 
   return (
-    <div className="min-h-screen bg-[#F5F5F7] text-[#1D1D1F] antialiased selection:bg-[#0071E3]/15 pb-28">
+    <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-[#F5F5F7] text-[#1D1D1F] antialiased selection:bg-[#0071E3]/15 pb-28">
       {/* RESPONSIVE TWO-ROW HEADER ON MOBILE, SINGLE-ROW ON DESKTOP */}
-      <header className="relative z-40 w-full max-w-full bg-white/95 backdrop-blur-md border-b border-black/[0.06] sticky top-0">
-        <div className="w-full max-w-5xl mx-auto px-3 sm:px-5 py-2.5 space-y-2 sm:space-y-0 sm:flex sm:items-center sm:justify-between sm:gap-3">
+      <header className="bg-white/95 backdrop-blur-md border-b border-black/[0.06] sticky top-0 z-30">
+        <div className="max-w-5xl mx-auto w-full min-w-0 px-2 sm:px-5 py-2.5 space-y-2 sm:space-y-0 sm:flex sm:items-center sm:justify-between sm:gap-3">
           {/* Row 1 (Mobile) / Left Group (Desktop) */}
           <div className="flex items-center justify-between gap-2 min-w-0 flex-1">
             <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -4098,7 +4078,7 @@ export default function BusinessTrackerApp({
               </button>
 
               {showActionsMenu && (
-                <div className="absolute right-0 mt-2 w-64 max-w-[calc(100vw-1.5rem)] bg-white rounded-2xl border border-black/[0.08] shadow-[0_14px_36px_rgba(0,0,0,0.12)] py-2 z-50">
+                <div className="absolute right-0 mt-2 w-64 bg-white rounded-2xl border border-black/[0.08] shadow-[0_14px_36px_rgba(0,0,0,0.12)] py-2 z-50">
                   <div className="px-3.5 py-1.5">
                     <p className="text-[10px] font-semibold uppercase tracking-wider text-[#86868B]">
                       Month &amp; Messaging
