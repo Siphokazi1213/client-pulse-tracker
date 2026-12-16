@@ -6,6 +6,7 @@ import OverviewDashboard from "./OverviewDashboard";
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { supabase } from "@/lib/supabase";
 import * as XLSX from "xlsx";
+import { ExpensesPage, WagesPayrollPage } from "./payroll-expenses";
 import {
   Camera,
   Plus,
@@ -174,6 +175,7 @@ interface PayrollPayment {
   staffId: string;
   workspaceId: string;
   billingMonth: string;
+  monthlyWage: number;
   firstHalfPaid: boolean;
   secondHalfPaid: boolean;
   fullMonthPaid: boolean;
@@ -729,9 +731,10 @@ export default function BusinessTrackerApp({
     defaultWage: "",
   });
 
-  // Payment Modal State
+    // Payment Modal State
   const [payingClient, setPayingClient] = useState<Client | null>(null);
   const [actualPaidInput, setActualPaidInput] = useState<string>("");
+  const [selectedPaymentMonths, setSelectedPaymentMonths] = useState<string[]>([]);
   const [allocationType, setAllocationType] =
     useState<PaymentAllocation>("Full Balance");
   const [paymentNoteInput, setPaymentNoteInput] = useState<string>("");
@@ -1104,9 +1107,10 @@ export default function BusinessTrackerApp({
     }
   }, [activeWorkspaceId, fetchWorkspaceRecords]);
 
-  useEffect(() => {
+    useEffect(() => {
     let isCurrent = true;
     setPayrollPayments([]);
+
     if (!activeWorkspaceId || !selectedMonth) {
       setPayrollPaymentLoading(false);
       return () => {
@@ -1115,13 +1119,20 @@ export default function BusinessTrackerApp({
     }
 
     setPayrollPaymentLoading(true);
+
     void supabase
       .from("payroll_payments")
-      .select("staff_id, workspace_id, billing_month, first_half_paid, second_half_paid, full_month_paid, round_1_paid_date, round_1_payment_method, round_2_paid_date, round_2_payment_method")
+      .select(
+        "staff_id, workspace_id, billing_month, monthly_wage, " +
+          "first_half_paid, second_half_paid, full_month_paid, " +
+          "round_1_paid_date, round_1_payment_method, " +
+          "round_2_paid_date, round_2_payment_method"
+      )
       .eq("workspace_id", activeWorkspaceId)
       .eq("billing_month", selectedMonth)
       .then(({ data, error }) => {
         if (!isCurrent) return;
+
         if (error) {
           setDbError(`Payroll payments: ${error.message}`);
           setPayrollPayments([]);
@@ -1131,22 +1142,32 @@ export default function BusinessTrackerApp({
               staffId: row.staff_id,
               workspaceId: row.workspace_id,
               billingMonth: row.billing_month,
+              monthlyWage:
+                Number(row.monthly_wage) > 0
+                  ? Number(row.monthly_wage)
+                  : 0,
               firstHalfPaid: Boolean(row.first_half_paid),
               round1PaidDate: row.round_1_paid_date || null,
-              round1PaymentMethod: row.round_1_payment_method || null,
+              round1PaymentMethod:
+                row.round_1_payment_method || null,
               secondHalfPaid: Boolean(row.second_half_paid),
               round2PaidDate: row.round_2_paid_date || null,
-              round2PaymentMethod: row.round_2_payment_method || null,
+              round2PaymentMethod:
+                row.round_2_payment_method || null,
               fullMonthPaid: Boolean(row.full_month_paid),
             }))
           );
         }
+
         setPayrollPaymentLoading(false);
       })
       .catch((error: unknown) => {
         if (!isCurrent) return;
+
         setDbError(
-          error instanceof Error ? error.message : "Unable to load payroll payments."
+          error instanceof Error
+            ? error.message
+            : "Unable to load payroll payments."
         );
         setPayrollPayments([]);
         setPayrollPaymentLoading(false);
@@ -1886,6 +1907,21 @@ export default function BusinessTrackerApp({
         getExpenseMatchScore(a, expenseSearchQuery)
     );
   }, [monthExpenses, expenseSearchQuery, getExpenseMatchScore]);
+    const getStaffMonthlyWage = useCallback(
+    (staff: StaffMember) => {
+      const payment = payrollPayments.find(
+        (record) =>
+          record.staffId === staff.id &&
+          record.billingMonth === selectedMonth &&
+          record.workspaceId === activeWorkspaceId
+      );
+
+      return payment?.monthlyWage > 0
+        ? payment.monthlyWage
+        : staff.defaultWage;
+    },
+    [payrollPayments, selectedMonth, activeWorkspaceId]
+  );
 
   const activePopUpReminders = reminders.filter((r) => {
     if (r.isDone) return false;
@@ -1904,13 +1940,13 @@ export default function BusinessTrackerApp({
   const totalPendingReminders =
     activePopUpReminders.length + (showInvoiceRunReminder ? 1 : 0);
 
-  const financials = useMemo(() => {
-    const monthlyCollected = paidMonthlyClients.reduce(
-      (sum, c) => sum + c.amountPaid,
+    const financials = useMemo(() => {
+          const monthlyCollected = paidMonthlyClients.reduce(
+      (sum, client) => sum + client.amountPaid,
       0
     );
-    const monthlyPending = unpaidMonthlyClients.reduce(
-      (sum, c) => sum + c.expectedAmount,
+        const monthlyPending = unpaidMonthlyClients.reduce(
+      (sum, client) => sum + client.expectedAmount,
       0
     );
 
@@ -1922,89 +1958,271 @@ export default function BusinessTrackerApp({
 
     adHocClientsList.forEach((client) => {
       client.adhocJobs.forEach((job) => {
-        if (job.status === "Paid") {
-          const paidVal = job.amountPaid || job.quotedAmount;
-          adHocCollected += paidVal;
-          if (job.paymentMethod === "eWallet") ewalletAdHoc += paidVal;
-          else if (job.paymentMethod === "Cash") cashAdHoc += paidVal;
-          else eftAdHoc += paidVal;
-        } else if (job.status === "Unpaid") {
-          adHocPending += job.quotedAmount;
+        if (job.jobDate.startsWith(selectedMonth)) {
+          if (job.status === "Paid") {
+            const paidVal = job.amountPaid || job.quotedAmount;
+            adHocCollected += paidVal;
+
+            if (job.paymentMethod === "eWallet") {
+              ewalletAdHoc += paidVal;
+            } else if (job.paymentMethod === "Cash") {
+              cashAdHoc += paidVal;
+            } else {
+              eftAdHoc += paidVal;
+            }
+          } else if (job.status === "Unpaid") {
+            adHocPending += job.quotedAmount;
+          }
         }
       });
     });
 
-    const totalIncome = monthlyCollected + adHocCollected;
-    const pendingIncome = monthlyPending + adHocPending;
-    const totalExpectedBilling = totalIncome + pendingIncome;
+    const collectedIncome = monthlyCollected + adHocCollected;
+
+    const previousMonth = getPreviousMonth(selectedMonth);
+
+    const previousMonthRemaining =
+      clients
+        .filter(
+          (client) =>
+            client.workspaceId === activeWorkspaceId &&
+            client.billingMonth === previousMonth &&
+            client.clientStatus === "Active"
+        )
+        .reduce((sum, client) => {
+          if (client.serviceType === "Monthly") {
+            return (
+              sum +
+              (client.status === "unpaid"
+                ? client.expectedAmount
+                : 0)
+            );
+          }
+
+          return (
+            sum +
+            client.adhocJobs
+              .filter(
+                (job) =>
+                  job.status === "Unpaid" ||
+                  job.status === "Quoted"
+              )
+              .reduce(
+                (jobSum, job) =>
+                  jobSum + job.quotedAmount,
+                0
+              )
+          );
+        }, 0);
+
+    const wagesTotal = payrollPayments
+      .filter(
+        (record) =>
+          record.workspaceId === activeWorkspaceId &&
+          record.billingMonth === selectedMonth
+      )
+      .reduce((sum, record) => {
+        const staff = staffList.find(
+          (member) => member.id === record.staffId
+        );
+        if (!staff) return sum;
+
+        const monthlyWage =
+          record.monthlyWage > 0
+            ? record.monthlyWage
+            : staff.defaultWage;
+
+        if (staff.payCycle === "Month-End") {
+          return (
+            sum +
+            (record.fullMonthPaid ? monthlyWage : 0)
+          );
+        }
+
+        return (
+          sum +
+          (record.firstHalfPaid ? monthlyWage / 2 : 0) +
+          (record.secondHalfPaid ? monthlyWage / 2 : 0)
+        );
+      }, 0);
+
+    const operatingExpensesTotal = monthExpenses
+      .filter(
+        (expense) =>
+          !expense.staffId &&
+          !expense.category.toLowerCase().includes("wage") &&
+          !expense.category.toLowerCase().includes("salar")
+      )
+      .reduce(
+        (sum, expense) => sum + expense.amount,
+        0
+      );
+
+    const categoryTotals = {
+      Fuel: 0,
+      Equipment: 0,
+      "Equipment & Mechanical Servicing": 0,
+      "Rent & Premises": 0,
+      "Other Expenses": 0,
+    };
+
+    monthExpenses
+      .filter(
+        (expense) =>
+          !expense.staffId &&
+          !expense.category.toLowerCase().includes("wage") &&
+          !expense.category.toLowerCase().includes("salar")
+      )
+      .forEach((expense) => {
+        const category =
+          expense.category.toLowerCase();
+
+        if (
+          category.includes("fuel") ||
+          category.includes("diesel") ||
+          category.includes("petrol")
+        ) {
+          categoryTotals.Fuel += expense.amount;
+        } else if (
+          category.includes("vehicle") ||
+          category.includes("mechanical") ||
+          category.includes("servic") ||
+          category.includes("maintenance")
+        ) {
+          categoryTotals[
+            "Equipment & Mechanical Servicing"
+          ] += expense.amount;
+        } else if (
+          category.includes("equipment") ||
+          category.includes("tool") ||
+          category.includes("trimmer") ||
+          category.includes("machinery")
+        ) {
+          categoryTotals.Equipment += expense.amount;
+        } else if (
+          category.includes("rent") ||
+          category.includes("premises") ||
+          category.includes("office")
+        ) {
+          categoryTotals["Rent & Premises"] +=
+            expense.amount;
+        } else {
+          categoryTotals["Other Expenses"] +=
+            expense.amount;
+        }
+      });
+
+    const totalExpenses =
+      wagesTotal + operatingExpensesTotal;
+
+    const pendingIncome =
+      monthlyPending + adHocPending;
+
+    const totalExpectedBilling =
+      collectedIncome + pendingIncome;
+
     const collectionPercent =
       totalExpectedBilling > 0
-        ? Math.min(100, Math.round((totalIncome / totalExpectedBilling) * 100))
+        ? Math.min(
+            100,
+            Math.round(
+              (collectedIncome /
+                totalExpectedBilling) *
+                100
+            )
+          )
         : 0;
 
-    const totalExpenses = monthExpenses.reduce((sum, e) => sum + e.amount, 0);
-    const wagesTotal = monthExpenses
-      .filter(
-        (e) =>
-          e.staffId ||
-          e.category.toLowerCase().includes("wage") ||
-          e.category.toLowerCase().includes("salar")
-      )
-      .reduce((sum, e) => sum + e.amount, 0);
-    const operatingExpensesTotal = totalExpenses - wagesTotal;
+    const netBalance =
+      collectedIncome - totalExpenses;
 
     const upcomingBillsTotal = reminders
-      .filter((r) => !r.isDone && r.reminderType === "Bill / Expense")
-      .reduce((sum, r) => sum + r.amount, 0);
-    const netBalance = totalIncome - totalExpenses;
+      .filter(
+        (reminder) =>
+          !reminder.isDone &&
+          reminder.reminderType === "Bill / Expense"
+      )
+      .reduce(
+        (sum, reminder) => sum + reminder.amount,
+        0
+      );
 
-    const eftTotal =
-      paidMonthlyClients
-        .filter((c) => c.paymentMethod === "EFT")
-        .reduce((s, c) => s + c.amountPaid, 0) + eftAdHoc;
-    const ewalletTotal =
-      paidMonthlyClients
-        .filter((c) => c.paymentMethod === "eWallet")
-        .reduce((s, c) => s + c.amountPaid, 0) + ewalletAdHoc;
-    const cashTotal =
-      paidMonthlyClients
-        .filter((c) => c.paymentMethod === "Cash")
-        .reduce((s, c) => s + c.amountPaid, 0) + cashAdHoc;
+    let status: "healthy" | "danger" | "loss" =
+      "healthy";
 
-    let status: "healthy" | "danger" | "loss" = "healthy";
     let advice = `Cash flow for ${formatMonthLabel(
       selectedMonth
     )} is healthy — ${collectionPercent}% of billed income collected so far.`;
 
-    if (totalIncome < totalExpenses) {
+    if (collectedIncome < totalExpenses) {
       status = "loss";
-      const deficit = totalExpenses - totalIncome;
-      advice = `Currently at a loss of R${deficit.toLocaleString()} for ${formatMonthLabel(
-        selectedMonth
-      )}. Follow up on unpaid balances worth R${pendingIncome.toLocaleString()}.`;
+      const deficit =
+        totalExpenses - collectedIncome;
+
+      advice =
+        `Currently at a loss of R${deficit.toLocaleString()} ` +
+        `for ${formatMonthLabel(selectedMonth)}.`;
     } else if (
-      (totalIncome > 0 && totalExpenses / totalIncome >= 0.75) ||
+      (collectedIncome > 0 &&
+        totalExpenses / collectedIncome >= 0.75) ||
       netBalance < upcomingBillsTotal
     ) {
       status = "danger";
       advice =
         netBalance < upcomingBillsTotal
-          ? `Caution: R${upcomingBillsTotal.toLocaleString()} in upcoming scheduled bills exceeds your current net balance of R${netBalance.toLocaleString()}.`
+          ? `Caution: R${upcomingBillsTotal.toLocaleString()} in upcoming bills exceeds your net balance of R${netBalance.toLocaleString()}.`
           : `Caution: Expenses are at ${Math.round(
-              (totalExpenses / totalIncome) * 100
-            )}% of collected income. Follow up on R${pendingIncome.toLocaleString()} pending.`;
+              (totalExpenses / collectedIncome) * 100
+            )}% of this month's collected income.`;
     }
+
+    const eftTotal =
+      paidMonthlyClients
+        .filter(
+          (client) => client.paymentMethod === "EFT"
+        )
+        .reduce(
+          (sum, client) =>
+            sum + client.amountPaid,
+          0
+        ) + eftAdHoc;
+
+    const ewalletTotal =
+      paidMonthlyClients
+        .filter(
+          (client) =>
+            client.paymentMethod === "eWallet"
+        )
+        .reduce(
+          (sum, client) =>
+            sum + client.amountPaid,
+          0
+        ) + ewalletAdHoc;
+
+    const cashTotal =
+      paidMonthlyClients
+        .filter(
+          (client) => client.paymentMethod === "Cash"
+        )
+        .reduce(
+          (sum, client) =>
+            sum + client.amountPaid,
+          0
+        ) + cashAdHoc;
 
     return {
       monthlyCollected,
       adHocCollected,
-      totalIncome,
+      collectedIncome,
+      totalIncome: collectedIncome,
       pendingIncome,
       totalExpectedBilling,
       collectionPercent,
       totalExpenses,
       wagesTotal,
       operatingExpensesTotal,
+      categoryTotals,
+      previousMonthRemaining,
       netBalance,
       eftTotal,
       ewalletTotal,
@@ -2017,10 +2235,13 @@ export default function BusinessTrackerApp({
     unpaidMonthlyClients,
     adHocClientsList,
     monthExpenses,
+    payrollPayments,
+    staffList,
+    clients,
+    activeWorkspaceId,
     reminders,
     selectedMonth,
   ]);
-
   const formatDisplayDate = (isoDate?: string) => {
     if (!isoDate) return "";
     const d = new Date(isoDate + "T00:00:00");
@@ -2868,85 +3089,127 @@ export default function BusinessTrackerApp({
     setEditingClient(null);
   };
 
-  const openPaymentModal = (client: Client) => {
+    const openPaymentModal = (client: Client) => {
     setPayingClient(client);
     setActualPaidInput(String(client.expectedAmount));
+
+    const clientKey = combineNameAndAddress(client.name, client.address).toLowerCase();
+    const priorUnpaidMonths =
+      clientArrearsMap.get(clientKey)?.unpaidPriorMonths ?? [];
+
+    setSelectedPaymentMonths(
+      Array.from(new Set([...priorUnpaidMonths, selectedMonth])).sort()
+    );
     setAllocationType("Full Balance");
     setPaymentNoteInput("");
+    setPaymentMethod(client.paymentMethod || "EFT");
     setPaymentDate(getLocalTodayISO());
   };
 
-  const handleConfirmPayment = async () => {
-    if (!payingClient || !activeWorkspaceId) return;
+    const handleConfirmPayment = async () => {
+    if (
+      !payingClient ||
+      !activeWorkspaceId ||
+      selectedPaymentMonths.length === 0
+    ) {
+      return;
+    }
+
     const paidNow = parseFloat(actualPaidInput);
     if (isNaN(paidNow) || paidNow <= 0) return;
 
     setSaving(true);
-    const remaining = payingClient.expectedAmount - paidNow;
-    const extraCredit =
-      paidNow > payingClient.expectedAmount
-        ? paidNow - payingClient.expectedAmount
-        : 0;
+    setDbError(null);
 
-    const noteSummary =
-      paymentNoteInput.trim() ||
-      (remaining > 0
-        ? `Partial payment (R${remaining.toLocaleString()} still due)`
-        : extraCredit > 0
-        ? `Includes R${extraCredit.toLocaleString()} advance credit`
-        : allocationType);
+    const monthlyRate =
+      payingClient.baseMonthlyRate > 0
+        ? payingClient.baseMonthlyRate
+        : payingClient.expectedAmount;
 
-    if (remaining > 0) {
-      await supabase.from("clients").insert({
+    const expectedTotal = monthlyRate * selectedPaymentMonths.length;
+    const extraCredit = Math.max(0, paidNow - expectedTotal);
+    const shortfall = Math.max(0, expectedTotal - paidNow);
+    let allocationRemaining = paidNow;
+    const orderedMonths = [...selectedPaymentMonths].sort();
+
+    for (let index = 0; index < orderedMonths.length; index++) {
+      const billingMonth = orderedMonths[index];
+      const isLastMonth = index === orderedMonths.length - 1;
+      const allocatedAmount = Math.min(monthlyRate, allocationRemaining);
+      allocationRemaining -= allocatedAmount;
+
+      const isSettled = allocatedAmount >= monthlyRate;
+      const monthCredit = isLastMonth ? extraCredit : 0;
+      const monthShortfall = isSettled ? 0 : monthlyRate - allocatedAmount;
+
+      const noteSummary =
+        paymentNoteInput.trim() ||
+        (extraCredit > 0
+          ? `Extra Credit Paid: R${extraCredit.toLocaleString()}`
+          : shortfall > 0
+          ? `Shortfall / Still Owed: R${monthShortfall.toLocaleString()}`
+          : "Settled in Full");
+
+      const matchingClient = clients.find(
+        (client) =>
+          client.workspaceId === activeWorkspaceId &&
+          client.billingMonth === billingMonth &&
+          combineNameAndAddress(client.name, client.address).toLowerCase() ===
+            combineNameAndAddress(
+              payingClient.name,
+              payingClient.address
+            ).toLowerCase()
+      );
+
+      const payload = {
         workspace_id: activeWorkspaceId,
-        billing_month: payingClient.billingMonth,
+        billing_month: billingMonth,
         name: combineNameAndAddress(payingClient.name, payingClient.address),
         phone: payingClient.phone,
         email: payingClient.email,
         preferred_contact: payingClient.preferredContact,
-        base_monthly_rate: payingClient.baseMonthlyRate,
-        expected_amount: payingClient.expectedAmount,
-        amount_paid: paidNow,
-        credit_balance: 0,
+        base_monthly_rate: monthlyRate,
+        expected_amount: monthlyRate,
+        amount_paid: allocatedAmount,
+        credit_balance: monthCredit,
         payment_note: noteSummary,
-        service_type: payingClient.serviceType,
+        service_type: "Monthly",
         client_status: "Active",
         adhoc_jobs: [],
-        invoice_sent: payingClient.invoiceSent,
-        reminder_sent: payingClient.reminderSent,
-        receipt_sent: false,
-        status: "paid",
-        payment_method: paymentMethod,
-        paid_date: paymentDate,
-      });
+        invoice_sent: isSettled,
+        reminder_sent: matchingClient?.reminderSent ?? false,
+        receipt_sent: isSettled,
+        status: isSettled ? "paid" : "unpaid",
+        payment_method: isSettled ? paymentMethod : null,
+        paid_date: isSettled ? paymentDate : null,
+      };
 
-      await supabase
-        .from("clients")
-        .update({
-          expected_amount: remaining,
-          payment_note: `R${paidNow} paid on ${formatDisplayDate(paymentDate)}`,
-        })
-        .eq("id", payingClient.id);
-    } else {
-      await supabase
-        .from("clients")
-        .update({
-          amount_paid: paidNow,
-          credit_balance: extraCredit,
-          payment_note: noteSummary,
-          status: "paid",
-          payment_method: paymentMethod,
-          paid_date: paymentDate,
-          receipt_sent: false,
-        })
-        .eq("id", payingClient.id);
+      let error;
+
+      if (matchingClient) {
+        ({ error } = await supabase
+          .from("clients")
+          .update(payload)
+          .eq("id", matchingClient.id)
+          .eq("workspace_id", activeWorkspaceId));
+      } else {
+        ({ error } = await supabase
+          .from("clients")
+          .insert(payload));
+      }
+
+      if (error) {
+        setSaving(false);
+        setDbError(error.message);
+        return;
+      }
     }
 
     await fetchWorkspaceRecords(activeWorkspaceId);
     setSaving(false);
     setPayingClient(null);
+    setSelectedPaymentMonths([]);
   };
-
   const toggleClientFlag = async (
     id: string,
     field: "invoiceSent" | "reminderSent" | "receiptSent"
@@ -3212,13 +3475,15 @@ export default function BusinessTrackerApp({
     setDbError(null);
 
     const previous = payrollPayments.find((record) => record.staffId === staff.id);
-    const next: PayrollPayment = {
+        const next: PayrollPayment = {
       staffId: staff.id,
       workspaceId: activeWorkspaceId,
       billingMonth: selectedMonth,
+      monthlyWage:
+        previous?.monthlyWage && previous.monthlyWage > 0
+          ? previous.monthlyWage
+          : staff.defaultWage,
       firstHalfPaid: previous?.firstHalfPaid ?? false,
-      secondHalfPaid: previous?.secondHalfPaid ?? false,
-      fullMonthPaid: previous?.fullMonthPaid ?? false,
       round1PaidDate: previous?.round1PaidDate ?? null,
       round1PaymentMethod: previous?.round1PaymentMethod ?? null,
       round2PaidDate: previous?.round2PaidDate ?? null,
@@ -3248,17 +3513,19 @@ export default function BusinessTrackerApp({
       next.round2PaymentMethod = paidMethod;
     }
 
-    const amount = part === "fullMonth" ? staff.defaultWage : staff.defaultWage / 2;
+        const monthlyWage =
+      previous?.monthlyWage && previous.monthlyWage > 0
+        ? previous.monthlyWage
+        : staff.defaultWage;
+
+    const amount = part === "fullMonth" ? monthlyWage : monthlyWage / 2;
     const partLabel = part === "firstHalf" ? " (1st Half)" : part === "secondHalf" ? " (2nd Half)" : "";
     const isMonthEnd = part === "fullMonth";
     const title = `${isMonthEnd ? "Month-End Salary" : "Fortnightly Wage"} - ${staff.name}${partLabel}`;
     const category = isMonthEnd ? "Month-End Salaries" : "Fortnightly Wages";
     const oldDate = round === 1 ? previous?.round1PaidDate : previous?.round2PaidDate;
     const oldMethod = round === 1 ? previous?.round1PaymentMethod : previous?.round2PaymentMethod;
-    const values = {
-      staff_id: staff.id,
-      workspace_id: activeWorkspaceId,
-      billing_month: selectedMonth,
+    const values = {staff_id: staff.id,workspace_id: activeWorkspaceId,billing_month: selectedMonth,monthly_wage: monthlyWage,
       first_half_paid: next.firstHalfPaid,
       second_half_paid: next.secondHalfPaid,
       full_month_paid: next.fullMonthPaid,
@@ -3415,26 +3682,71 @@ export default function BusinessTrackerApp({
     await fetchWorkspaceRecords(activeWorkspaceId);
   };
 
-  const handleUpdateStaffWage = async (staffId: string, newAmount: string) => {
+    const handleUpdateStaffWage = async (
+    staffId: string,
+    newAmount: string
+  ) => {
     const parsed = parseFloat(newAmount);
-    if (isNaN(parsed) || parsed < 0) return;
+    if (
+      isNaN(parsed) ||
+      parsed < 0 ||
+      !activeWorkspaceId ||
+      !selectedMonth
+    ) {
+      return;
+    }
 
     setDbError(null);
+
+    const existing = payrollPayments.find(
+      (record) =>
+        record.staffId === staffId &&
+        record.billingMonth === selectedMonth
+    );
+
+    const nextPayment: PayrollPayment = {
+      staffId,
+      workspaceId: activeWorkspaceId,
+      billingMonth: selectedMonth,
+      monthlyWage: parsed,
+      firstHalfPaid: existing?.firstHalfPaid ?? false,
+      secondHalfPaid: existing?.secondHalfPaid ?? false,
+      fullMonthPaid: existing?.fullMonthPaid ?? false,
+      round1PaidDate: existing?.round1PaidDate ?? null,
+      round1PaymentMethod: existing?.round1PaymentMethod ?? null,
+      round2PaidDate: existing?.round2PaidDate ?? null,
+      round2PaymentMethod: existing?.round2PaymentMethod ?? null,
+    };
+
     const { error } = await supabase
-      .from("staff_members")
-      .update({ default_wage: parsed })
-      .eq("id", staffId)
-      .eq("workspace_id", activeWorkspaceId);
+      .from("payroll_payments")
+      .upsert(
+        {
+          staff_id: staffId,
+          workspace_id: activeWorkspaceId,
+          billing_month: selectedMonth,
+          monthly_wage: parsed,
+          first_half_paid: nextPayment.firstHalfPaid,
+          second_half_paid: nextPayment.secondHalfPaid,
+          full_month_paid: nextPayment.fullMonthPaid,
+          round_1_paid_date: nextPayment.round1PaidDate,
+          round_1_payment_method: nextPayment.round1PaymentMethod,
+          round_2_paid_date: nextPayment.round2PaidDate,
+          round_2_payment_method: nextPayment.round2PaymentMethod,
+        },
+        { onConflict: "staff_id,billing_month" }
+      );
 
     if (error) {
       setDbError(error.message);
       return;
     }
-    setStaffList((prev) =>
-      prev.map((s) => (s.id === staffId ? { ...s, defaultWage: parsed } : s))
-    );
-  };
 
+    setPayrollPayments((current) => [
+      ...current.filter((record) => record.staffId !== staffId),
+      nextPayment,
+    ]);
+  };
   const openNewExpenseModal = () => {
     setEditingExpense(null);
     setSlipFallbackText(null);
@@ -4365,6 +4677,7 @@ export default function BusinessTrackerApp({
             )}
 
             {/* ===================================================================== */}
+     {/* ===================================================================== */}
             {/* PAGE 1: CLIENTS & MONEY RECEIVED (MONTHLY / AD-HOC / INACTIVE)        */}
             {/* ===================================================================== */}
             {activePage === "clients" && (
@@ -5485,54 +5798,64 @@ export default function BusinessTrackerApp({
                     </p>
                   </div>
 
-                  <div className="md:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                    <div className="md:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="bg-white p-5 rounded-3xl border border-black/[0.06]">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-medium text-[#6E6E73]">
-                          Total Outgoing ({formatMonthLabel(selectedMonth)})
-                        </span>
-                        <span className="w-7 h-7 rounded-full bg-[#FF9500]/12 text-[#C93400] flex items-center justify-center">
-                          <TrendingDown className="w-4 h-4" />
-                        </span>
-                      </div>
+                      <span className="text-xs font-medium text-[#6E6E73]">
+                        Money Obtained This Month
+                      </span>
+                      <p className="text-2xl font-semibold tracking-tight tabular-nums mt-2 text-[#1D1D1F]">
+                        R{financials.collectedIncome.toLocaleString()}
+                      </p>
+                      <p className="text-[11px] text-[#86868B] mt-2">
+                        Actual money received in {formatMonthLabel(selectedMonth)}
+                      </p>
+                    </div>
+
+                    <div className="bg-white p-5 rounded-3xl border border-black/[0.06]">
+                      <span className="text-xs font-medium text-[#6E6E73]">
+                        Carried Over from Previous Month
+                      </span>
+                      <p className="text-2xl font-semibold tracking-tight tabular-nums mt-2 text-[#B25000]">
+                        R{financials.previousMonthRemaining.toLocaleString()}
+                      </p>
+                      <p className="text-[11px] text-[#86868B] mt-2">
+                        Remaining balance from{" "}
+                        {formatMonthLabel(getPreviousMonth(selectedMonth))}
+                      </p>
+                    </div>
+
+                    <div className="bg-white p-5 rounded-3xl border border-black/[0.06]">
+                      <span className="text-xs font-medium text-[#6E6E73]">
+                        Total Outgoing
+                      </span>
                       <p className="text-2xl font-semibold tracking-tight tabular-nums mt-2 text-[#1D1D1F]">
                         R{financials.totalExpenses.toLocaleString()}
                       </p>
                       <p className="text-[11px] text-[#86868B] mt-2 tabular-nums">
-                        Wages: R{financials.wagesTotal.toLocaleString()} · Ops: R
-                        {financials.operatingExpensesTotal.toLocaleString()}
+                        Wages: R{financials.wagesTotal.toLocaleString()} ·
+                        Ops: R{financials.operatingExpensesTotal.toLocaleString()}
                       </p>
                     </div>
 
-                    <div className="bg-white p-5 rounded-3xl border border-black/[0.06] flex flex-col justify-between">
-                      <div>
-                        <span className="text-xs font-medium text-[#6E6E73]">
-                          Quick Expense Actions
-                        </span>
-                        <p className="text-xs text-[#86868B] mt-1">
-                          Snap a till slip or add an expense directly.
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap gap-2 mt-3">
-                        <label className="cursor-pointer bg-[#F5F5F7] hover:bg-[#E8E8ED] text-[#1D1D1F] px-3.5 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 transition">
-                          <Camera className="w-3.5 h-3.5 text-[#0071E3]" />
-                          Snap Slip
-                          <input
-                            type="file"
-                            accept="image/*"
-                            capture="environment"
-                            className="hidden"
-                            onChange={handleSlipPhotoSelect}
-                          />
-                        </label>
-                        <button
-                          onClick={openNewExpenseModal}
-                          className="bg-[#1D1D1F] text-white px-4 py-2 rounded-full text-xs font-semibold flex items-center gap-1.5 hover:bg-black/85 transition"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          Add Expense
-                        </button>
-                      </div>
+                    <div className="bg-white p-5 rounded-3xl border border-black/[0.06]">
+                      <span className="text-xs font-medium text-[#6E6E73]">
+                        Month Net Balance
+                      </span>
+                      <p
+                        className={`text-2xl font-semibold tracking-tight tabular-nums mt-2 ${
+                          financials.netBalance < 0
+                            ? "text-[#FF453A]"
+                            : "text-[#248A3D]"
+                        }`}
+                      >
+                        {financials.netBalance < 0 ? "-" : "+"}R
+                        {Math.abs(
+                          financials.netBalance
+                        ).toLocaleString()}
+                      </p>
+                      <p className="text-[11px] text-[#86868B] mt-2">
+                        Money obtained minus total outgoing
+                      </p>
                     </div>
                   </div>
                 </section>
@@ -5572,432 +5895,141 @@ export default function BusinessTrackerApp({
                   </div>
                 )}
 
-                <div className="bg-white rounded-2xl p-2 border border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] flex items-center gap-2">
-                  <Search className="w-4 h-4 text-[#0071E3] ml-2.5 shrink-0" />
-                  <input
-                    type="text"
-                    value={expenseSearchQuery}
-                    onChange={(e) => setExpenseSearchQuery(e.target.value)}
-                    placeholder="Search staff, expense, EFT/Cash/eWallet, or amount (e.g. Samuel, Cash, 1400) — matches pop to top..."
-                    className="flex-1 bg-transparent text-xs sm:text-sm text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none py-1.5"
-                  />
-                  {expenseSearchQuery.trim() && (
-                    <>
-                      <span className="text-[11px] font-semibold text-[#0071E3] bg-[#0071E3]/10 px-2.5 py-1 rounded-full shrink-0">
-                        {displayedStaffList.length + displayedMonthExpenses.length}{" "}
-                        at top
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setExpenseSearchQuery("")}
-                        title="Clear search"
-                        className="p-1.5 rounded-full hover:bg-[#F5F5F7] text-[#6E6E73] shrink-0"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </>
-                  )}
-                </div>
+                <WagesPayrollPage
+                  selectedMonth={selectedMonth}
+                  activeWorkspaceName={activeWorkspace?.name ?? ""}
+                  staffList={staffList}
+                  payrollPayments={payrollPayments}
+                  payrollPaymentLoading={payrollPaymentLoading}
+                  payrollPaymentBusyKeys={payrollPaymentBusyKeys}
+                  saving={saving}
+                  duplicateStaffIds={duplicateStaffIdSet}
+                  onAddStaff={openAddStaffModal}
+                  onEditStaff={openEditStaffModal}
+                  onDeleteStaff={handleDeleteStaffMember}
+                  onUpdateStaffPaymentMethod={handleUpdateStaffPaymentMethod}
+                  onUpdateStaffWage={handleUpdateStaffWage}
+                  onTogglePayment={handleToggleStaffPayrollPayment}
+                  onUpdatePaymentDetails={handleUpdatePayrollPaymentDetails}
+                  onBatchPay={async (staffIds, round) => {
+                    const selectedStaff = staffList.filter((staff) =>
+                      staffIds.includes(staff.id)
+                    );
 
-                {/* 1. STAFF PAYROLL ROSTER */}
-                <div className="bg-white rounded-3xl p-5 border border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <h3 className="font-semibold text-sm text-[#1D1D1F]">
-                        Staff Payroll Roster (Fortnightly &amp; Month-End)
-                      </h3>
-                      <p className="text-xs text-[#86868B]">
-                        Set EFT, eWallet, or Cash per staff member and tick Pay to log
-                        into {formatMonthLabel(selectedMonth)}.
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        onClick={openAddStaffModal}
-                        className="text-xs font-semibold px-3.5 py-1.5 rounded-full bg-[#1D1D1F] text-white flex items-center gap-1.5 hover:bg-black/85"
-                      >
-                        <UserPlus className="w-3.5 h-3.5" />
-                        Add Staff
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="inline-flex p-1 rounded-full bg-[#F5F5F7] border border-black/[0.05]">
-                    {(["All", "Fortnightly", "Month-End"] as const).map((cycle) => {
-                      const count =
-                        cycle === "All"
-                          ? staffList.length
-                          : staffList.filter((s) => s.payCycle === cycle).length;
-                      return (
-                        <button
-                          key={cycle}
-                          type="button"
-                          onClick={() => setPayrollCycleFilter(cycle)}
-                          className={`px-3 py-1 rounded-full text-xs font-semibold transition ${
-                            payrollCycleFilter === cycle
-                              ? "bg-white text-[#1D1D1F] shadow-sm"
-                              : "text-[#6E6E73] hover:text-[#1D1D1F]"
-                          }`}
-                        >
-                          {cycle} ({count})
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {displayedStaffList.length === 0 ? (
-                    <p className="text-xs text-[#86868B]">
-                      {expenseSearchQuery.trim()
-                        ? `No staff matching "${expenseSearchQuery}".`
-                        : `No ${
-                            payrollCycleFilter === "All"
-                              ? ""
-                              : payrollCycleFilter + " "
-                          }staff added yet for ${activeWorkspace?.name}. Click + Add Staff to add your team in one go.`}
-                    </p>
-                  ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                      {displayedStaffList.map((staff) => {
-                        const isDupStaff = duplicateStaffIdSet.has(staff.id);
+                    await Promise.all(
+                      selectedStaff.map((staff) => {
                         const payment = payrollPayments.find(
                           (record) => record.staffId === staff.id
                         );
-                        const firstHalfPaid = payment?.firstHalfPaid ?? false;
-                        const secondHalfPaid = payment?.secondHalfPaid ?? false;
-                        const fullMonthPaid = payment?.fullMonthPaid ?? false;
-                        const halfAmount = staff.defaultWage / 2;
-                        const paidAmount = staff.payCycle === "Month-End"
-                          ? (fullMonthPaid ? staff.defaultWage : 0)
-                          : (firstHalfPaid ? halfAmount : 0) + (secondHalfPaid ? halfAmount : 0);
-                        const fullyPaid = staff.payCycle === "Month-End"
-                          ? fullMonthPaid
-                          : firstHalfPaid && secondHalfPaid;
-                        const progressLabel = fullyPaid
-                          ? `Fully Paid (${formatRand(paidAmount)} / ${formatRand(staff.defaultWage)})`
-                          : paidAmount > 0
-                          ? `1st Half Paid (${formatRand(paidAmount)} / ${formatRand(staff.defaultWage)})`
-                          : `Unpaid (${formatRand(0)} / ${formatRand(staff.defaultWage)})`;
-                        return (
-                          <div
-                            key={staff.id}
-                            className={`p-4 rounded-2xl border flex flex-col justify-between gap-3 transition ${
-                              isDupStaff
-                                ? "bg-[#FFF5F5] border-[#FF3B30]/40"
-                                : fullyPaid
-                                ? "bg-[#34C759]/[0.06] border-[#34C759]/25"
-                                : "bg-[#F5F5F7]/70 border-black/[0.05]"
-                            }`}
-                          >
-                            <div className="flex items-start justify-between gap-2">
-                              <div>
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <p className="font-semibold text-sm text-[#1D1D1F]">
-                                    {staff.name}
-                                  </p>
-                                  {isDupStaff && (
-                                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#FF3B30] text-white">
-                                      Duplicate
-                                    </span>
-                                  )}
-                                  <span
-                                    className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                                      staff.payCycle === "Month-End"
-                                        ? "bg-[#0071E3]/12 text-[#0071E3]"
-                                        : "bg-[#FF9500]/15 text-[#B25000]"
-                                    }`}
-                                  >
-                                    {staff.payCycle}
-                                  </span>
-                                </div>
-                                <p className="text-[11px] text-[#6E6E73] mt-0.5">
-                                  {staff.role}
-                                </p>
-                              </div>
 
-                              <div className="flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => openEditStaffModal(staff)}
-                                  title="Edit staff details & payment method"
-                                  className="p-1.5 rounded-full text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-white"
-                                >
-                                  <Pencil className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteStaffMember(staff)}
-                                  title="Delete staff member"
-                                  className="p-1.5 rounded-full text-[#6E6E73] hover:text-[#FF3B30] hover:bg-white"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            </div>
+                        const alreadyPaid =
+                          round === "firstHalf"
+                            ? payment?.firstHalfPaid
+                            : round === "secondHalf"
+                            ? payment?.secondHalfPaid
+                            : payment?.fullMonthPaid;
 
-                            <div className="flex items-center gap-1">
-                              {PAYMENT_METHODS.map((method) => (
-                                <button
-                                  key={method}
-                                  type="button"
-                                  onClick={() =>
-                                    handleUpdateStaffPaymentMethod(staff, method)
-                                  }
-                                  className={`flex-1 py-1 rounded-full text-[10px] font-semibold transition ${
-                                    staff.paymentMethod === method
-                                      ? "bg-[#1D1D1F] text-white"
-                                      : "bg-white text-[#6E6E73] border border-black/[0.06] hover:text-[#1D1D1F]"
-                                  }`}
-                                >
-                                  {method}
-                                </button>
-                              ))}
-                            </div>
+                        return alreadyPaid
+                          ? Promise.resolve()
+                          : handleToggleStaffPayrollPayment(staff, round);
+                      })
+                    );
+                  }}
+                  formatMonthLabel={formatMonthLabel}
+                  formatRand={formatRand}
+                />
 
-                            <div className="flex items-center justify-between gap-2 pt-0.5">
-                              <div className="flex items-center gap-1">
-                                <span className="text-xs text-[#86868B]">R</span>
-                                <input
-                                  type="number"
-                                  value={staff.defaultWage}
-                                  onChange={(e) =>
-                                    handleUpdateStaffWage(staff.id, e.target.value)
-                                  }
-                                  className="w-24 bg-white border border-black/[0.08] rounded-lg px-2 py-1 text-xs font-semibold tabular-nums"
-                                />
-                              </div>
-                              <span className={`rounded-full px-2.5 py-1 text-[10px] font-semibold ${fullyPaid ? "bg-[#34C759]/15 text-[#2E6F40]" : paidAmount > 0 ? "bg-[#FF9500]/15 text-[#B25000]" : "bg-white text-[#6E6E73] border border-black/[0.06]"}`}>
-                                {progressLabel}
-                              </span>
-                            </div>
+                <ExpensesPage
+                  selectedMonth={selectedMonth}
+                  monthExpenses={monthExpenses}
+                  expenseSearchQuery={expenseSearchQuery}
+                  onExpenseSearchChange={setExpenseSearchQuery}
+                  targetMonth={
+                    expenseMoveTargetMonth || getNextMonth(selectedMonth)
+                  }
+                  onTargetMonthChange={setExpenseMoveTargetMonth}
+                  saving={saving}
+                  duplicateExpenseIds={duplicateExpenseIdSet}
+                  onMoveExpense={handleMoveExpenseTotally}
+                  onCopyExpense={handleCopyExpenseToMonth}
+                  onBulkMove={async (expenseIds, targetMonth) => {
+                    if (
+                      !expenseIds.length ||
+                      targetMonth === selectedMonth ||
+                      !activeWorkspaceId
+                    ) {
+                      return;
+                    }
 
-                            {staff.payCycle === "Fortnightly" ? (
-                              <div className="grid grid-cols-2 gap-2">
-                                {([
-                                  { part: "firstHalf", label: "Round 1 (15th)", paid: firstHalfPaid, date: payment?.round1PaidDate, method: payment?.round1PaymentMethod },
-                                  { part: "secondHalf", label: "Round 2 (Month-End)", paid: secondHalfPaid, date: payment?.round2PaidDate, method: payment?.round2PaymentMethod },
-                                ] as const).map(({ part, label, paid, date, method }) => {
-                                  const busy = payrollPaymentBusyKeys.has(`${staff.id}:${selectedMonth}:${part}`);
-                                  return (
-                                    <div key={part} className="space-y-1.5">
-                                      <button
-                                        type="button"
-                                        disabled={payrollPaymentLoading || busy}
-                                        onClick={() => handleToggleStaffPayrollPayment(staff, part)}
-                                        className={`flex w-full flex-col items-center rounded-xl border px-2 py-2 text-[10px] font-semibold transition disabled:cursor-wait disabled:opacity-60 ${paid ? "border-[#2E6F40]/20 bg-[#2E6F40] text-white" : "border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-[#F5F5F7]"}`}
-                                      >
-                                        <span>{busy ? "Saving…" : `${paid ? "Paid" : label} · ${formatRand(halfAmount)}`}</span>
-                                        <span className={`mt-0.5 text-[9px] ${paid ? "text-white/75" : "text-[#86868B]"}`}>
-                                          {paid ? `${date || "Date missing"} · ${method || "EFT"}` : "Mark paid"}
-                                        </span>
-                                      </button>
-                                      {paid && (
-                                        <div className="space-y-1 rounded-lg bg-white p-1.5">
-                                          <input
-                                            aria-label={`${staff.name} ${label} payment date`}
-                                            type="date"
-                                            value={date || ""}
-                                            onChange={(event) => handleUpdatePayrollPaymentDetails(staff, part, "date", event.target.value)}
-                                            className="w-full rounded-md border border-black/[0.08] px-1.5 py-1 text-[10px] text-[#1D1D1F]"
-                                          />
-                                          <div className="grid grid-cols-2 gap-1">
-                                            {(["EFT", "Cash"] as const).map((option) => (
-                                              <button
-                                                key={option}
-                                                type="button"
-                                                aria-pressed={(method || "EFT") === option}
-                                                onClick={() => handleUpdatePayrollPaymentDetails(staff, part, "method", option)}
-                                                className={`rounded-md px-1 py-1 text-[9px] font-semibold ${(method || "EFT") === option ? "bg-[#1D1D1F] text-white" : "bg-[#F5F5F7] text-[#6E6E73]"}`}
-                                              >
-                                                {option}
-                                              </button>
-                                            ))}
-                                          </div>
-                                        </div>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            ) : (
-                              <div className="space-y-1.5">
-                              <button
-                                type="button"
-                                disabled={payrollPaymentLoading || payrollPaymentBusyKeys.has(`${staff.id}:${selectedMonth}:fullMonth`)}
-                                onClick={() => handleToggleStaffPayrollPayment(staff, "fullMonth")}
-                                className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition disabled:cursor-wait disabled:opacity-60 ${fullMonthPaid ? "border-[#2E6F40]/20 bg-[#2E6F40] text-white" : "border-black/[0.08] bg-white text-[#1D1D1F] hover:bg-[#F5F5F7]"}`}
-                              >
-                                {payrollPaymentBusyKeys.has(`${staff.id}:${selectedMonth}:fullMonth`) ? "Saving…" : `${fullMonthPaid ? "Paid" : "Pay Month-End"} — ${formatRand(staff.defaultWage)}`}
-                                {fullMonthPaid ? ` · ${payment?.round1PaidDate || "Date missing"} · ${payment?.round1PaymentMethod || "EFT"}` : ""}
-                              </button>
-                              {fullMonthPaid && (
-                                <div className="flex flex-wrap items-center gap-2 rounded-lg bg-white p-1.5">
-                                  <input
-                                    aria-label={`${staff.name} Month-End payment date`}
-                                    type="date"
-                                    value={payment?.round1PaidDate || ""}
-                                    onChange={(event) => handleUpdatePayrollPaymentDetails(staff, "fullMonth", "date", event.target.value)}
-                                    className="min-w-0 flex-1 rounded-md border border-black/[0.08] px-1.5 py-1 text-[10px] text-[#1D1D1F]"
-                                  />
-                                  {(["EFT", "Cash"] as const).map((option) => (
-                                    <button
-                                      key={option}
-                                      type="button"
-                                      aria-pressed={(payment?.round1PaymentMethod || "EFT") === option}
-                                      onClick={() => handleUpdatePayrollPaymentDetails(staff, "fullMonth", "method", option)}
-                                      className={`rounded-md px-2 py-1 text-[9px] font-semibold ${(payment?.round1PaymentMethod || "EFT") === option ? "bg-[#1D1D1F] text-white" : "bg-[#F5F5F7] text-[#6E6E73]"}`}
-                                    >
-                                      {option}
-                                    </button>
-                                  ))}
-                                </div>
-                              )}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
+                    setSaving(true);
+                    setDbError(null);
 
-                {/* 2. RECORDED EXPENSES & WAGES LEDGER (WITH MOVE TOTALLY & KEEP + COPY) */}
-                <div className="space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-                    <h3 className="font-semibold text-xs uppercase tracking-wider text-[#86868B]">
-                      Recorded Expenses &amp; Wages ({formatMonthLabel(selectedMonth)}) ·{" "}
-                      {displayedMonthExpenses.length}
-                    </h3>
+                    await ensureMonthInWorkspace(targetMonth);
 
-                    <div className="flex items-center gap-2 bg-white border border-black/[0.08] rounded-full px-3 py-1">
-                      <span className="text-[11px] font-medium text-[#6E6E73]">
-                        Target Month:
-                      </span>
-                      <input
-                        type="month"
-                        value={expenseMoveTargetMonth || getNextMonth(selectedMonth)}
-                        onChange={(e) =>
-                          setExpenseMoveTargetMonth(e.target.value)
-                        }
-                        className="text-xs font-semibold text-[#1D1D1F] bg-transparent focus:outline-none"
-                      />
-                    </div>
-                  </div>
+                    const { error } = await supabase
+                      .from("expenses")
+                      .update({
+                        billing_month: targetMonth,
+                        date: `${targetMonth}-01`,
+                      })
+                      .in("id", expenseIds);
 
-                  {displayedMonthExpenses.length === 0 ? (
-                    <div className="bg-white rounded-3xl p-8 text-center border border-black/[0.06] text-xs text-[#86868B]">
-                      {expenseSearchQuery.trim()
-                        ? `No expenses matching "${expenseSearchQuery}" in ${formatMonthLabel(
-                            selectedMonth
-                          )}.`
-                        : `No expenses logged yet for ${formatMonthLabel(selectedMonth)}.`}
-                    </div>
-                  ) : (
-                    displayedMonthExpenses.map((exp) => {
-                      const isDupExp = duplicateExpenseIdSet.has(exp.id);
-                      const chosenTarget =
-                        expenseMoveTargetMonth || getNextMonth(selectedMonth);
-                      const canMoveTarget = chosenTarget !== exp.billingMonth;
+                    setSaving(false);
 
-                      return (
-                        <div
-                          key={exp.id}
-                          className={`bg-white rounded-2xl p-4 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-                            isDupExp
-                              ? "border-[#FF3B30]/40 bg-[#FFF5F5]/40"
-                              : expenseSearchQuery.trim()
-                              ? "border-[#0071E3]/40 shadow-[0_4px_12px_rgba(0,113,227,0.06)]"
-                              : "border-black/[0.06]"
-                          }`}
-                        >
-                          <div>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <h3 className="font-semibold text-sm text-[#1D1D1F]">
-                                {exp.title}
-                              </h3>
-                              {isDupExp && (
-                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#FF3B30] text-white">
-                                  Duplicate
-                                </span>
-                              )}
-                              <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-[#F5F5F7] text-[#6E6E73]">
-                                {exp.category}
-                              </span>
-                              <span
-                                className={`text-[11px] px-2.5 py-0.5 rounded-full font-semibold ${
-                                  exp.paymentMethod === "Cash"
-                                    ? "bg-[#FF9500]/15 text-[#B25000]"
-                                    : exp.paymentMethod === "eWallet"
-                                    ? "bg-[#0071E3]/12 text-[#0071E3]"
-                                    : "bg-[#34C759]/15 text-[#248A3D]"
-                                }`}
-                              >
-                                {exp.paymentMethod}
-                              </span>
-                            </div>
-                            <p className="text-xs text-[#86868B] mt-0.5">
-                              {formatDisplayDate(exp.date)}
-                              {exp.staffName ? ` · ${exp.staffName}` : ""}
-                            </p>
-                          </div>
+                    if (error) {
+                      setDbError(error.message);
+                      return;
+                    }
 
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <p className="font-semibold text-sm text-[#1D1D1F] tabular-nums mr-1">
-                              -R{exp.amount.toLocaleString()}
-                            </p>
+                    await fetchWorkspaceRecords(activeWorkspaceId);
+                  }}
+                  onBulkCopy={async (expenseIds, targetMonth) => {
+                    if (
+                      !expenseIds.length ||
+                      targetMonth === selectedMonth ||
+                      !activeWorkspaceId
+                    ) {
+                      return;
+                    }
 
-                            {canMoveTarget && (
-                              <button
-                                type="button"
-                                disabled={saving}
-                                onClick={() =>
-                                  handleMoveExpenseTotally(exp, chosenTarget)
-                                }
-                                title={`Move totally to ${formatMonthLabel(
-                                  chosenTarget
-                                )} (removes from ${formatMonthLabel(selectedMonth)})`}
-                                className="px-2.5 py-1 rounded-full bg-[#FF9500]/15 text-[#B25000] hover:bg-[#FF9500]/25 text-[11px] font-semibold flex items-center gap-1 transition"
-                              >
-                                <ArrowRight className="w-3 h-3" />
-                                Move to {formatShortMonth(chosenTarget)}
-                              </button>
-                            )}
+                    const copiedExpenses = monthExpenses.filter((expense) =>
+                      expenseIds.includes(expense.id)
+                    );
 
-                            <button
-                              type="button"
-                              disabled={saving}
-                              onClick={() =>
-                                handleCopyExpenseToMonth(exp, chosenTarget)
-                              }
-                              title={`Keep in ${formatMonthLabel(
-                                selectedMonth
-                              )} and also add to ${formatMonthLabel(chosenTarget)}`}
-                              className="px-2.5 py-1 rounded-full bg-[#0071E3]/10 text-[#0071E3] hover:bg-[#0071E3]/20 text-[11px] font-semibold flex items-center gap-1 transition"
-                            >
-                              <CopyPlus className="w-3 h-3" />
-                              Copy to {formatShortMonth(chosenTarget)}
-                            </button>
+                    setSaving(true);
+                    setDbError(null);
 
-                            <button
-                              type="button"
-                              onClick={() => openEditExpenseModal(exp)}
-                              title="Edit expense & payment method"
-                              className="p-1.5 rounded-full text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-[#F5F5F7]"
-                            >
-                              <Pencil className="w-4 h-4" />
-                            </button>
-                            <button
-                              onClick={() => handleDeleteExpense(exp)}
-                              title="Delete expense"
-                              className="p-1.5 rounded-full text-[#86868B] hover:text-[#FF3B30] hover:bg-[#F5F5F7]"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
+                    await ensureMonthInWorkspace(targetMonth);
+
+                    const { error } = await supabase.from("expenses").insert(
+                      copiedExpenses.map((expense) => ({
+                        workspace_id: activeWorkspaceId,
+                        billing_month: targetMonth,
+                        title: expense.title,
+                        category: expense.category,
+                        payment_method: expense.paymentMethod,
+                        staff_id: expense.staffId || null,
+                        staff_name: expense.staffName || null,
+                        amount: expense.amount,
+                        date: expense.date,
+                      }))
+                    );
+
+                    setSaving(false);
+
+                    if (error) {
+                      setDbError(error.message);
+                      return;
+                    }
+
+                    await fetchWorkspaceRecords(activeWorkspaceId);
+                  }}
+                  onEditExpense={openEditExpenseModal}
+                  onDeleteExpense={handleDeleteExpense}
+                  formatMonthLabel={formatMonthLabel}
+                  formatShortMonth={formatShortMonth}
+                  formatDisplayDate={formatDisplayDate}
+                />
 
                 {/* 3. SCHEDULED REMINDERS MANAGER */}
                 <div className="bg-white rounded-3xl p-5 border border-black/[0.06] shadow-[0_2px_8px_rgba(0,0,0,0.02)] space-y-4">
@@ -6076,7 +6108,6 @@ export default function BusinessTrackerApp({
                 </div>
               </div>
             )}
-
             {/* ===================================================================== */}
             {/* PAGE 3: AREA TIMETABLE & CREW VISIT ROSTER                            */}
             {/* ===================================================================== */}
@@ -7830,7 +7861,10 @@ export default function BusinessTrackerApp({
                 Record Client Payment
               </h3>
               <button
-                onClick={() => setPayingClient(null)}
+                onClick={() => {
+  setPayingClient(null);
+  setSelectedPaymentMonths([]);
+}}
                 className="p-1 rounded-full hover:bg-[#F5F5F7]"
               >
                 <X className="w-5 h-5 text-[#6E6E73]" />
@@ -7847,6 +7881,46 @@ export default function BusinessTrackerApp({
               </p>
             </div>
 
+                        <div>
+              <label className="block text-xs font-medium text-[#6E6E73] mb-1">
+                Billing Months
+              </label>
+              <div className="max-h-32 space-y-1.5 overflow-y-auto rounded-2xl border border-black/[0.06] bg-[#F5F5F7] p-2">
+                {currentAvailableMonths.map((month) => {
+                  const checked = selectedPaymentMonths.includes(month);
+
+                  return (
+                    <label
+                      key={month}
+                      className="flex cursor-pointer items-center justify-between rounded-xl px-2.5 py-2 hover:bg-white"
+                    >
+                      <span className="text-xs font-medium text-[#1D1D1F]">
+                        {formatMonthLabel(month)}
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(event) =>
+                          setSelectedPaymentMonths((current) => {
+                            if (event.target.checked) {
+                              return Array.from(
+                                new Set([...current, month])
+                              ).sort();
+                            }
+                            return current.filter(
+                              (selectedMonth) =>
+                                selectedMonth !== month
+                            );
+                          })
+                        }
+                        className="h-4 w-4 rounded accent-[#0071E3]"
+                      />
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">
                 Amount Received (R)
@@ -7854,31 +7928,47 @@ export default function BusinessTrackerApp({
               <input
                 type="number"
                 value={actualPaidInput}
-                onChange={(e) => setActualPaidInput(e.target.value)}
+                onChange={(event) =>
+                  setActualPaidInput(event.target.value)
+                }
                 className="w-full bg-[#F5F5F7] border border-black/[0.06] rounded-2xl px-3.5 py-2.5 text-base font-semibold tabular-nums focus:bg-white focus:border-[#0071E3] focus:outline-none"
               />
-              {parseFloat(actualPaidInput || "0") > 0 &&
-                parseFloat(actualPaidInput || "0") <
-                  payingClient.expectedAmount && (
-                  <p className="text-xs text-[#B25000] mt-1 font-medium">
-                    Partial payment: R
-                    {(
-                      payingClient.expectedAmount - parseFloat(actualPaidInput)
-                    ).toLocaleString()}{" "}
-                    will stay in Unpaid for {formatMonthLabel(selectedMonth)}.
-                  </p>
-                )}
-              {parseFloat(actualPaidInput || "0") >
-                payingClient.expectedAmount && (
-                <p className="text-xs text-[#248A3D] mt-1 font-medium">
-                  Overpayment: R
-                  {(
-                    parseFloat(actualPaidInput) - payingClient.expectedAmount
-                  ).toLocaleString()}{" "}
-                  will be saved as advance credit.
-                </p>
-              )}
             </div>
+
+            {(() => {
+              const monthlyRate =
+                payingClient.baseMonthlyRate > 0
+                  ? payingClient.baseMonthlyRate
+                  : payingClient.expectedAmount;
+              const expectedTotal =
+                monthlyRate * selectedPaymentMonths.length;
+              const paidNow =
+                parseFloat(actualPaidInput || "0") || 0;
+              const difference = paidNow - expectedTotal;
+
+              return (
+                <div className="rounded-2xl border border-black/[0.06] bg-[#F5F5F7] p-3 text-xs tabular-nums">
+                  <p className="font-medium text-[#6E6E73]">
+                    Expected Total: R{expectedTotal.toLocaleString()}
+                  </p>
+                  {difference < 0 ? (
+                    <p className="mt-1 font-semibold text-[#B25000]">
+                      Shortfall / Still Owed: R
+                      {Math.abs(difference).toLocaleString()}
+                    </p>
+                  ) : difference > 0 ? (
+                    <p className="mt-1 font-semibold text-[#248A3D]">
+                      Extra Credit Paid: R
+                      {difference.toLocaleString()}
+                    </p>
+                  ) : (
+                    <p className="mt-1 font-semibold text-[#248A3D]">
+                      Settled in Full
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
 
             <div>
               <label className="block text-xs font-medium text-[#6E6E73] mb-1">
