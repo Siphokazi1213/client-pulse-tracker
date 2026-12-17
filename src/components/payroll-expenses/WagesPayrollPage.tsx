@@ -176,18 +176,15 @@ export default function WagesPayrollPage({
                 record.billingMonth === selectedMonth
             );
 
-            const staffMonthlyWage =
+            const effectiveWage =
               payment?.monthlyWage && payment.monthlyWage > 0
                 ? payment.monthlyWage
                 : staff.defaultWage;
-
-            const firstHalfPaid =
-              payment?.firstHalfPaid ?? false;
-            const secondHalfPaid =
-              payment?.secondHalfPaid ?? false;
-            const fullMonthPaid =
-              payment?.fullMonthPaid ?? false;
-            const halfAmount = staffMonthlyWage / 2;
+            const staffMonthlyWage = effectiveWage;
+            const firstHalfPaid = payment?.firstHalfPaid ?? false;
+            const secondHalfPaid = payment?.secondHalfPaid ?? false;
+            const fullMonthPaid = payment?.fullMonthPaid ?? false;
+            const halfAmount = effectiveWage / 2;
 
             const selected = selectedIds.has(staff.id);
             const fullyPaid =

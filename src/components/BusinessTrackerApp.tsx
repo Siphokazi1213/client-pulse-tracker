@@ -1120,48 +1120,54 @@ export default function BusinessTrackerApp({
 
     setPayrollPaymentLoading(true);
 
-    void supabase
-      .from("payroll_payments")
-      .select(
-        "staff_id, workspace_id, billing_month, monthly_wage, " +
-          "first_half_paid, second_half_paid, full_month_paid, " +
-          "round_1_paid_date, round_1_payment_method, " +
-          "round_2_paid_date, round_2_payment_method"
-      )
-      .eq("workspace_id", activeWorkspaceId)
-      .eq("billing_month", selectedMonth)
-      .then(({ data, error }) => {
+        void (async () => {
+      try {
+        const { data, error } = await supabase
+          .from("payroll_payments")
+          .select(
+            "staff_id, workspace_id, billing_month, monthly_wage, " +
+              "first_half_paid, second_half_paid, full_month_paid, " +
+              "round_1_paid_date, round_1_payment_method, " +
+              "round_2_paid_date, round_2_payment_method"
+          )
+          .eq("workspace_id", activeWorkspaceId)
+          .eq("billing_month", selectedMonth);
+
         if (!isCurrent) return;
 
         if (error) {
           setDbError(`Payroll payments: ${error.message}`);
           setPayrollPayments([]);
-        } else {
-          setPayrollPayments(
-            (data || []).map((row) => ({
-              staffId: row.staff_id,
-              workspaceId: row.workspace_id,
-              billingMonth: row.billing_month,
-              monthlyWage:
-                Number(row.monthly_wage) > 0
-                  ? Number(row.monthly_wage)
-                  : 0,
-              firstHalfPaid: Boolean(row.first_half_paid),
-              round1PaidDate: row.round_1_paid_date || null,
-              round1PaymentMethod:
-                row.round_1_payment_method || null,
-              secondHalfPaid: Boolean(row.second_half_paid),
-              round2PaidDate: row.round_2_paid_date || null,
-              round2PaymentMethod:
-                row.round_2_payment_method || null,
-              fullMonthPaid: Boolean(row.full_month_paid),
-            }))
-          );
+          return;
         }
 
-        setPayrollPaymentLoading(false);
-      })
-      .catch((error: unknown) => {
+        const rows = Array.isArray(data)
+          ? (data as Array<Record<string, unknown>>)
+          : [];
+
+        const mappedPayments: PayrollPayment[] = rows.map((row) => ({
+  staffId: String(row.staffId ?? ""),
+  workspaceId: String(row.workspaceId ?? activeWorkspaceId),
+  billingMonth: String(row.billingMonth ?? selectedMonth),
+  monthlyWage:
+    typeof row.monthly_wage === "number"
+      ? row.monthly_wage
+      : Number(row.monthly_wage ?? 0) || 0,
+          firstHalfPaid: Boolean(row.first_half_paid),
+          secondHalfPaid: Boolean(row.second_half_paid),
+          fullMonthPaid: Boolean(row.full_month_paid),
+          round1PaidDate:
+            (row.round_1_paid_date as string | null) ?? null,
+          round1PaymentMethod:
+            (row.round_1_payment_method as PayrollPaymentMethod | null) ?? null,
+          round2PaidDate:
+            (row.round_2_paid_date as string | null) ?? null,
+          round2PaymentMethod:
+            (row.round_2_payment_method as PayrollPaymentMethod | null) ?? null,
+        }));
+
+        setPayrollPayments(mappedPayments);
+      } catch (error) {
         if (!isCurrent) return;
 
         setDbError(
@@ -1170,8 +1176,10 @@ export default function BusinessTrackerApp({
             : "Unable to load payroll payments."
         );
         setPayrollPayments([]);
-        setPayrollPaymentLoading(false);
-      });
+      } finally {
+        if (isCurrent) setPayrollPaymentLoading(false);
+      }
+    })();
 
     return () => {
       isCurrent = false;
@@ -3465,119 +3473,163 @@ export default function BusinessTrackerApp({
   };
 
   const handleToggleStaffPayrollPayment = async (
-    staff: StaffMember,
-    part: "firstHalf" | "secondHalf" | "fullMonth"
-  ) => {
-    if (!activeWorkspaceId || !selectedMonth) return;
-    const busyKey = `${staff.id}:${selectedMonth}:${part}`;
-    if (payrollPaymentBusyKeys.has(busyKey)) return;
-    setPayrollPaymentBusyKeys((current) => new Set(current).add(busyKey));
-    setDbError(null);
+  staff: StaffMember,
+  part: "firstHalf" | "secondHalf" | "fullMonth"
+) => {
+  if (!activeWorkspaceId || !selectedMonth) return;
 
-    const previous = payrollPayments.find((record) => record.staffId === staff.id);
-        const next: PayrollPayment = {
-      staffId: staff.id,
-      workspaceId: activeWorkspaceId,
-      billingMonth: selectedMonth,
-      monthlyWage:
-        previous?.monthlyWage && previous.monthlyWage > 0
-          ? previous.monthlyWage
-          : staff.defaultWage,
-      firstHalfPaid: previous?.firstHalfPaid ?? false,
-      round1PaidDate: previous?.round1PaidDate ?? null,
-      round1PaymentMethod: previous?.round1PaymentMethod ?? null,
-      round2PaidDate: previous?.round2PaidDate ?? null,
-      round2PaymentMethod: previous?.round2PaymentMethod ?? null,
-    };
-    const wasPaid = part === "firstHalf"
-      ? next.firstHalfPaid
+  const busyKey = `${staff.id}:${selectedMonth}:${part}`;
+  if (payrollPaymentBusyKeys.has(busyKey)) return;
+
+  setPayrollPaymentBusyKeys((current) => new Set(current).add(busyKey));
+  setDbError(null);
+
+  const previous = payrollPayments.find(
+    (record) =>
+      record.staffId === staff.id &&
+      record.billingMonth === selectedMonth &&
+      record.workspaceId === activeWorkspaceId
+  );
+
+  const effectiveWage =
+    previous?.monthlyWage && previous.monthlyWage > 0
+      ? previous.monthlyWage
+      : staff.defaultWage;
+
+  const wasPaid =
+    part === "firstHalf"
+      ? previous?.firstHalfPaid ?? false
       : part === "secondHalf"
-      ? next.secondHalfPaid
-      : next.fullMonthPaid;
-    const round = part === "secondHalf" ? 2 : 1;
-    const paidDate = wasPaid ? null : getLocalTodayISO();
-    const paidMethod: PayrollPaymentMethod | null = wasPaid
-      ? null
-      : staff.paymentMethod === "Cash"
+        ? previous?.secondHalfPaid ?? false
+        : previous?.fullMonthPaid ?? false;
+
+  const round = part === "secondHalf" ? 2 : 1;
+  const paidDate = wasPaid ? null : getLocalTodayISO();
+  const paidMethod: PayrollPaymentMethod | null = wasPaid
+    ? null
+    : staff.paymentMethod === "Cash"
       ? "Cash"
       : "EFT";
 
-    if (part === "firstHalf") next.firstHalfPaid = !wasPaid;
-    if (part === "secondHalf") next.secondHalfPaid = !wasPaid;
-    if (part === "fullMonth") next.fullMonthPaid = !wasPaid;
-    if (round === 1) {
-      next.round1PaidDate = paidDate;
-      next.round1PaymentMethod = paidMethod;
-    } else {
-      next.round2PaidDate = paidDate;
-      next.round2PaymentMethod = paidMethod;
-    }
+  const nextPayment: PayrollPayment = {
+    staffId: staff.id,
+    workspaceId: activeWorkspaceId,
+    billingMonth: selectedMonth,
+    monthlyWage: effectiveWage,
+    firstHalfPaid:
+      part === "firstHalf"
+        ? !wasPaid
+        : previous?.firstHalfPaid ?? false,
+    secondHalfPaid:
+      part === "secondHalf"
+        ? !wasPaid
+        : previous?.secondHalfPaid ?? false,
+    fullMonthPaid:
+      part === "fullMonth"
+        ? !wasPaid
+        : previous?.fullMonthPaid ?? false,
+    round1PaidDate:
+      round === 1 ? paidDate : previous?.round1PaidDate ?? null,
+    round1PaymentMethod:
+      round === 1 ? paidMethod : previous?.round1PaymentMethod ?? null,
+    round2PaidDate:
+      round === 2 ? paidDate : previous?.round2PaidDate ?? null,
+    round2PaymentMethod:
+      round === 2 ? paidMethod : previous?.round2PaymentMethod ?? null,
+  };
 
-        const monthlyWage =
-      previous?.monthlyWage && previous.monthlyWage > 0
-        ? previous.monthlyWage
-        : staff.defaultWage;
+  const amount =
+    part === "fullMonth" ? effectiveWage : effectiveWage / 2;
 
-    const amount = part === "fullMonth" ? monthlyWage : monthlyWage / 2;
-    const partLabel = part === "firstHalf" ? " (1st Half)" : part === "secondHalf" ? " (2nd Half)" : "";
-    const isMonthEnd = part === "fullMonth";
-    const title = `${isMonthEnd ? "Month-End Salary" : "Fortnightly Wage"} - ${staff.name}${partLabel}`;
-    const category = isMonthEnd ? "Month-End Salaries" : "Fortnightly Wages";
-    const oldDate = round === 1 ? previous?.round1PaidDate : previous?.round2PaidDate;
-    const oldMethod = round === 1 ? previous?.round1PaymentMethod : previous?.round2PaymentMethod;
-    const values = {staff_id: staff.id,workspace_id: activeWorkspaceId,billing_month: selectedMonth,monthly_wage: monthlyWage,
-      first_half_paid: next.firstHalfPaid,
-      second_half_paid: next.secondHalfPaid,
-      full_month_paid: next.fullMonthPaid,
-      round_1_paid_date: next.round1PaidDate,
-      round_1_payment_method: next.round1PaymentMethod,
-      round_2_paid_date: next.round2PaidDate,
-      round_2_payment_method: next.round2PaymentMethod,
-    };
-    const restorePayment = async () => {
-      if (previous) {
-        const { error } = await supabase.from("payroll_payments").upsert({
-          ...values,
-          first_half_paid: previous.firstHalfPaid,
-          second_half_paid: previous.secondHalfPaid,
-          full_month_paid: previous.fullMonthPaid,
-          round_1_paid_date: previous.round1PaidDate,
-          round_1_payment_method: previous.round1PaymentMethod,
-          round_2_paid_date: previous.round2PaidDate,
-          round_2_payment_method: previous.round2PaymentMethod,
-        }, { onConflict: "staff_id,billing_month" });
-        if (error) setDbError(`Could not restore payroll record: ${error.message}`);
-      } else {
-        const { error } = await supabase
-          .from("payroll_payments")
-          .delete()
-          .eq("staff_id", staff.id)
-          .eq("workspace_id", activeWorkspaceId)
-          .eq("billing_month", selectedMonth);
-        if (error) setDbError(`Could not restore payroll record: ${error.message}`);
-      }
-    };
+  const partLabel =
+    part === "firstHalf"
+      ? " (1st Half)"
+      : part === "secondHalf"
+        ? " (2nd Half)"
+        : "";
 
-    try {
-      const { error: paymentError } = await supabase
+  const isMonthEnd = part === "fullMonth";
+  const title =
+    `${isMonthEnd ? "Month-End Salary" : "Fortnightly Wage"} - ${staff.name}${partLabel}`;
+  const category =
+    isMonthEnd ? "Month-End Salaries" : "Fortnightly Wages";
+
+  const values = {
+    staff_id: staff.id,
+    workspace_id: activeWorkspaceId,
+    billing_month: selectedMonth,
+    monthly_wage: effectiveWage,
+    first_half_paid: nextPayment.firstHalfPaid,
+    second_half_paid: nextPayment.secondHalfPaid,
+    full_month_paid: nextPayment.fullMonthPaid,
+    round_1_paid_date: nextPayment.round1PaidDate,
+    round_1_payment_method: nextPayment.round1PaymentMethod,
+    round_2_paid_date: nextPayment.round2PaidDate,
+    round_2_payment_method: nextPayment.round2PaymentMethod,
+  };
+
+  const restorePayment = async () => {
+    if (previous) {
+      const { error } = await supabase
         .from("payroll_payments")
-        .upsert(values, { onConflict: "staff_id,billing_month" });
-      if (paymentError) throw paymentError;
+        .upsert(
+          {
+            staff_id: staff.id,
+            workspace_id: activeWorkspaceId,
+            billing_month: selectedMonth,
+            monthly_wage: previous.monthlyWage,
+            first_half_paid: previous.firstHalfPaid,
+            second_half_paid: previous.secondHalfPaid,
+            full_month_paid: previous.fullMonthPaid,
+            round_1_paid_date: previous.round1PaidDate,
+            round_1_payment_method: previous.round1PaymentMethod,
+            round_2_paid_date: previous.round2PaidDate,
+            round_2_payment_method: previous.round2PaymentMethod,
+          },
+          { onConflict: "staff_id,billing_month" }
+        );
 
-      if (wasPaid) {
-        const { error: expenseError } = await supabase
-          .from("expenses")
-          .delete()
-          .eq("workspace_id", activeWorkspaceId)
-          .eq("staff_id", staff.id)
-          .eq("billing_month", selectedMonth)
-          .eq("title", title);
-        if (expenseError) {
-          await restorePayment();
-          throw expenseError;
-        }
-      } else {
-        const { error: expenseError } = await supabase.from("expenses").insert({
+      if (error) {
+        setDbError(`Could not restore payroll record: ${error.message}`);
+      }
+    } else {
+      const { error } = await supabase
+        .from("payroll_payments")
+        .delete()
+        .eq("staff_id", staff.id)
+        .eq("workspace_id", activeWorkspaceId)
+        .eq("billing_month", selectedMonth);
+
+      if (error) {
+        setDbError(`Could not restore payroll record: ${error.message}`);
+      }
+    }
+  };
+
+  try {
+    const { error: paymentError } = await supabase
+      .from("payroll_payments")
+      .upsert(values, { onConflict: "staff_id,billing_month" });
+
+    if (paymentError) throw paymentError;
+
+    if (wasPaid) {
+      const { error: expenseError } = await supabase
+        .from("expenses")
+        .delete()
+        .eq("workspace_id", activeWorkspaceId)
+        .eq("staff_id", staff.id)
+        .eq("billing_month", selectedMonth)
+        .eq("title", title);
+
+      if (expenseError) {
+        await restorePayment();
+        throw expenseError;
+      }
+    } else {
+      const { error: expenseError } = await supabase
+        .from("expenses")
+        .insert({
           workspace_id: activeWorkspaceId,
           billing_month: selectedMonth,
           title,
@@ -3588,27 +3640,39 @@ export default function BusinessTrackerApp({
           amount,
           date: paidDate,
         });
-        if (expenseError) {
-          await restorePayment();
-          throw expenseError;
-        }
-      }
 
-      setPayrollPayments((current) => [
-        ...current.filter((record) => record.staffId !== staff.id),
-        next,
-      ]);
-      await fetchWorkspaceRecords(activeWorkspaceId);
-    } catch (error) {
-      setDbError(error instanceof Error ? error.message : "Unable to save payroll payment.");
-    } finally {
-      setPayrollPaymentBusyKeys((current) => {
-        const nextKeys = new Set(current);
-        nextKeys.delete(busyKey);
-        return nextKeys;
-      });
+      if (expenseError) {
+        await restorePayment();
+        throw expenseError;
+      }
     }
-  };
+
+    setPayrollPayments((current) => [
+      ...current.filter(
+        (record) =>
+          !(
+            record.staffId === staff.id &&
+            record.billingMonth === selectedMonth
+          )
+      ),
+      nextPayment,
+    ]);
+
+    await fetchWorkspaceRecords(activeWorkspaceId);
+  } catch (error) {
+    setDbError(
+      error instanceof Error
+        ? error.message
+        : "Unable to save payroll payment."
+    );
+  } finally {
+    setPayrollPaymentBusyKeys((current) => {
+      const nextKeys = new Set(current);
+      nextKeys.delete(busyKey);
+      return nextKeys;
+    });
+  }
+};
 
   const handleUpdatePayrollPaymentDetails = async (
     staff: StaffMember,
