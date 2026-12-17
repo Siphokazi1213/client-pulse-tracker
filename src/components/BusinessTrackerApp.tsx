@@ -1920,8 +1920,7 @@ billingMonth: String(row.billing_month ?? selectedMonth),
       const payment = payrollPayments.find(
         (record) =>
           record.staffId === staff.id &&
-          record.billingMonth === selectedMonth &&
-          record.workspaceId === activeWorkspaceId
+          record.billingMonth === selectedMonth
       );
 
       const monthlyWage =
