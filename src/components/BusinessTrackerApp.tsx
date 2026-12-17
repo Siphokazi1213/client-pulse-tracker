@@ -1142,13 +1142,13 @@ export default function BusinessTrackerApp({
         }
 
         const rows = Array.isArray(data)
-          ? (data as Array<Record<string, unknown>>)
-          : [];
+  ? (data as unknown as Array<Record<string, unknown>>)
+  : [];
 
         const mappedPayments: PayrollPayment[] = rows.map((row) => ({
-  staffId: String(row.staffId ?? ""),
-  workspaceId: String(row.workspaceId ?? activeWorkspaceId),
-  billingMonth: String(row.billingMonth ?? selectedMonth),
+  staffId: String(row.staff_id ?? ""),
+workspaceId: String(row.workspace_id ?? activeWorkspaceId),
+billingMonth: String(row.billing_month ?? selectedMonth),
   monthlyWage:
     typeof row.monthly_wage === "number"
       ? row.monthly_wage
@@ -1924,9 +1924,12 @@ export default function BusinessTrackerApp({
           record.workspaceId === activeWorkspaceId
       );
 
-      return payment?.monthlyWage > 0
-        ? payment.monthlyWage
-        : staff.defaultWage;
+      const monthlyWage =
+  payment?.monthlyWage && payment.monthlyWage > 0
+    ? payment.monthlyWage
+    : staff.defaultWage;
+
+return monthlyWage;
     },
     [payrollPayments, selectedMonth, activeWorkspaceId]
   );
