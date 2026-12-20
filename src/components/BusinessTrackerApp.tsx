@@ -59,6 +59,12 @@ import {
   CopyPlus,
   ArrowRight,
   LayoutDashboard,
+  Menu,
+  WalletCards,
+  CalendarDays,
+  MessageSquareText,
+  MapPinned,
+  CircleDollarSign,
 } from "lucide-react";
 
 type PaymentMethod = "EFT" | "eWallet" | "Cash";
@@ -569,8 +575,9 @@ export default function BusinessTrackerApp({
   // Target month for moving or copying an expense across months
   const [expenseMoveTargetMonth, setExpenseMoveTargetMonth] = useState<string>("");
 
-  // Top-level separate pages
-  const [activePage, setActivePage] = useState<MainPage>("clients");
+  // Top-level separate pages (default to overview/dashboard instead of clients)
+  const [activePage, setActivePage] = useState<MainPage>("overview");
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   // Onboarding form
   const [firstCompanyForm, setFirstCompanyForm] = useState({
@@ -2035,38 +2042,45 @@ return monthlyWage;
         const staff = staffList.find(
           (member) => member.id === record.staffId
         );
-        if (!staff) return sum;
 
         const monthlyWage =
-          record.monthlyWage > 0
+          record.monthlyWage && record.monthlyWage > 0
             ? record.monthlyWage
-            : staff.defaultWage;
+            : Number(staff?.defaultWage ?? 0);
 
-        if (staff.payCycle === "Month-End") {
-          return (
-            sum +
-            (record.fullMonthPaid ? monthlyWage : 0)
-          );
+        if (monthlyWage <= 0) return sum;
+
+        if (staff?.payCycle === "Month-End") {
+          return sum + (record.fullMonthPaid ? monthlyWage : 0);
         }
 
-        return (
-          sum +
-          (record.firstHalfPaid ? monthlyWage / 2 : 0) +
-          (record.secondHalfPaid ? monthlyWage / 2 : 0)
-        );
+        const halfWage = monthlyWage / 2;
+        const splitPaid =
+          (record.firstHalfPaid ? halfWage : 0) +
+          (record.secondHalfPaid ? halfWage : 0);
+
+        if (splitPaid > 0) return sum + splitPaid;
+        return sum + (record.fullMonthPaid ? monthlyWage : 0);
       }, 0);
 
-    const operatingExpensesTotal = monthExpenses
-      .filter(
-        (expense) =>
-          !expense.staffId &&
-          !expense.category.toLowerCase().includes("wage") &&
-          !expense.category.toLowerCase().includes("salar")
-      )
-      .reduce(
-        (sum, expense) => sum + expense.amount,
-        0
+    const isWageExpense = (expense: (typeof monthExpenses)[number]) => {
+      const category = (expense.category ?? "").toLowerCase();
+      return (
+        Boolean(expense.staffId) ||
+        category.includes("wage") ||
+        category.includes("salar") ||
+        category.includes("payroll")
       );
+    };
+
+    const operatingExpenses = monthExpenses.filter(
+      (expense) => !isWageExpense(expense)
+    );
+
+    const operatingExpensesTotal = operatingExpenses.reduce(
+      (sum, expense) => sum + Number(expense.amount ?? 0),
+      0
+    );
 
     const categoryTotals = {
       Fuel: 0,
@@ -2076,89 +2090,67 @@ return monthlyWage;
       "Other Expenses": 0,
     };
 
-    monthExpenses
-      .filter(
-        (expense) =>
-          !expense.staffId &&
-          !expense.category.toLowerCase().includes("wage") &&
-          !expense.category.toLowerCase().includes("salar")
-      )
-      .forEach((expense) => {
-        const category =
-          expense.category.toLowerCase();
+    operatingExpenses.forEach((expense) => {
+      const category = (expense.category ?? "").toLowerCase();
+      const amount = Number(expense.amount ?? 0);
 
-        if (
-          category.includes("fuel") ||
-          category.includes("diesel") ||
-          category.includes("petrol")
-        ) {
-          categoryTotals.Fuel += expense.amount;
-        } else if (
-          category.includes("vehicle") ||
-          category.includes("mechanical") ||
-          category.includes("servic") ||
-          category.includes("maintenance")
-        ) {
-          categoryTotals[
-            "Equipment & Mechanical Servicing"
-          ] += expense.amount;
-        } else if (
-          category.includes("equipment") ||
-          category.includes("tool") ||
-          category.includes("trimmer") ||
-          category.includes("machinery")
-        ) {
-          categoryTotals.Equipment += expense.amount;
-        } else if (
-          category.includes("rent") ||
-          category.includes("premises") ||
-          category.includes("office")
-        ) {
-          categoryTotals["Rent & Premises"] +=
-            expense.amount;
-        } else {
-          categoryTotals["Other Expenses"] +=
-            expense.amount;
-        }
-      });
+      if (
+        category.includes("fuel") ||
+        category.includes("diesel") ||
+        category.includes("petrol")
+      ) {
+        categoryTotals.Fuel += amount;
+      } else if (
+        category.includes("vehicle") ||
+        category.includes("mechanical") ||
+        category.includes("servic") ||
+        category.includes("maintenance")
+      ) {
+        categoryTotals["Equipment & Mechanical Servicing"] += amount;
+      } else if (
+        category.includes("equipment") ||
+        category.includes("tool") ||
+        category.includes("trimmer") ||
+        category.includes("machinery")
+      ) {
+        categoryTotals.Equipment += amount;
+      } else if (
+        category.includes("rent") ||
+        category.includes("premises") ||
+        category.includes("office")
+      ) {
+        categoryTotals["Rent & Premises"] += amount;
+      } else {
+        categoryTotals["Other Expenses"] += amount;
+      }
+    });
 
-    const totalExpenses =
-      wagesTotal + operatingExpensesTotal;
+    const totalExpenses = wagesTotal + operatingExpensesTotal;
 
-    const pendingIncome =
-      monthlyPending + adHocPending;
+    const pendingIncome = monthlyPending + adHocPending;
 
-    const totalExpectedBilling =
-      collectedIncome + pendingIncome;
+    const totalExpectedBilling = collectedIncome + pendingIncome;
 
     const collectionPercent =
       totalExpectedBilling > 0
         ? Math.min(
             100,
-            Math.round(
-              (collectedIncome /
-                totalExpectedBilling) *
-                100
-            )
+            Math.round((collectedIncome / totalExpectedBilling) * 100)
           )
         : 0;
 
-    const netBalance =
-      collectedIncome - totalExpenses;
+    const netBalance = collectedIncome - totalExpenses;
+    const totalAvailableWithCarryover =
+      Number(previousMonthRemaining ?? 0) + collectedIncome;
 
     const upcomingBillsTotal = reminders
       .filter(
         (reminder) =>
-          !reminder.isDone &&
-          reminder.reminderType === "Bill / Expense"
+          !reminder.isDone && reminder.reminderType === "Bill / Expense"
       )
-      .reduce(
-        (sum, reminder) => sum + reminder.amount,
-        0
-      );
+      .reduce((sum, reminder) => sum + Number(reminder.amount ?? 0), 0);
 
-    let status: "healthy" | "danger" | "loss" =
-      "healthy";
+    let status: "healthy" | "danger" | "loss" = "healthy";
 
     let advice = `Cash flow for ${formatMonthLabel(
       selectedMonth
@@ -2166,15 +2158,13 @@ return monthlyWage;
 
     if (collectedIncome < totalExpenses) {
       status = "loss";
-      const deficit =
-        totalExpenses - collectedIncome;
+      const deficit = totalExpenses - collectedIncome;
 
       advice =
         `Currently at a loss of R${deficit.toLocaleString()} ` +
         `for ${formatMonthLabel(selectedMonth)}.`;
     } else if (
-      (collectedIncome > 0 &&
-        totalExpenses / collectedIncome >= 0.75) ||
+      (collectedIncome > 0 && totalExpenses / collectedIncome >= 0.75) ||
       netBalance < upcomingBillsTotal
     ) {
       status = "danger";
@@ -2188,42 +2178,27 @@ return monthlyWage;
 
     const eftTotal =
       paidMonthlyClients
-        .filter(
-          (client) => client.paymentMethod === "EFT"
-        )
-        .reduce(
-          (sum, client) =>
-            sum + client.amountPaid,
-          0
-        ) + eftAdHoc;
+        .filter((client) => client.paymentMethod === "EFT")
+        .reduce((sum, client) => sum + Number(client.amountPaid ?? 0), 0) +
+      Number(eftAdHoc ?? 0);
 
     const ewalletTotal =
       paidMonthlyClients
-        .filter(
-          (client) =>
-            client.paymentMethod === "eWallet"
-        )
-        .reduce(
-          (sum, client) =>
-            sum + client.amountPaid,
-          0
-        ) + ewalletAdHoc;
+        .filter((client) => client.paymentMethod === "eWallet")
+        .reduce((sum, client) => sum + Number(client.amountPaid ?? 0), 0) +
+      Number(ewalletAdHoc ?? 0);
 
     const cashTotal =
       paidMonthlyClients
-        .filter(
-          (client) => client.paymentMethod === "Cash"
-        )
-        .reduce(
-          (sum, client) =>
-            sum + client.amountPaid,
-          0
-        ) + cashAdHoc;
+        .filter((client) => client.paymentMethod === "Cash")
+        .reduce((sum, client) => sum + Number(client.amountPaid ?? 0), 0) +
+      Number(cashAdHoc ?? 0);
 
     return {
       monthlyCollected,
       adHocCollected,
       collectedIncome,
+      moneyObtained: collectedIncome,
       totalIncome: collectedIncome,
       pendingIncome,
       totalExpectedBilling,
@@ -2233,6 +2208,7 @@ return monthlyWage;
       operatingExpensesTotal,
       categoryTotals,
       previousMonthRemaining,
+      totalAvailableWithCarryover,
       netBalance,
       eftTotal,
       ewalletTotal,
@@ -2431,7 +2407,6 @@ return monthlyWage;
     await fetchWorkspaceRecords(activeWorkspaceId);
     setAdHocTargetClient(null);
   };
-
   const handleToggleAdHocJobPaidStatus = async (
     client: Client,
     jobId: string,
@@ -3493,10 +3468,11 @@ return monthlyWage;
       record.workspaceId === activeWorkspaceId
   );
 
+  // Month-scoped snapshot: editing a past/future month's wage never mutates staff.defaultWage
   const effectiveWage =
     previous?.monthlyWage && previous.monthlyWage > 0
       ? previous.monthlyWage
-      : staff.defaultWage;
+      : Number(staff.defaultWage ?? 0);
 
   const wasPaid =
     part === "firstHalf"
@@ -3513,83 +3489,65 @@ return monthlyWage;
       ? "Cash"
       : "EFT";
 
+  const nextFirstHalf =
+    part === "firstHalf" ? !wasPaid : previous?.firstHalfPaid ?? false;
+  const nextSecondHalf =
+    part === "secondHalf" ? !wasPaid : previous?.secondHalfPaid ?? false;
+  const nextFullMonth =
+    part === "fullMonth"
+      ? !wasPaid
+      : nextFirstHalf && nextSecondHalf;
+
   const nextPayment: PayrollPayment = {
     staffId: staff.id,
     workspaceId: activeWorkspaceId,
     billingMonth: selectedMonth,
     monthlyWage: effectiveWage,
-    firstHalfPaid:
-      part === "firstHalf"
-        ? !wasPaid
-        : previous?.firstHalfPaid ?? false,
-    secondHalfPaid:
-      part === "secondHalf"
-        ? !wasPaid
-        : previous?.secondHalfPaid ?? false,
-    fullMonthPaid:
-      part === "fullMonth"
-        ? !wasPaid
-        : previous?.fullMonthPaid ?? false,
+    firstHalfPaid: nextFirstHalf,
+    secondHalfPaid: nextSecondHalf,
+    fullMonthPaid: nextFullMonth,
     round1PaidDate:
-      round === 1 ? paidDate : previous?.round1PaidDate ?? null,
+      part === "firstHalf" ? paidDate : previous?.round1PaidDate ?? null,
     round1PaymentMethod:
-      round === 1 ? paidMethod : previous?.round1PaymentMethod ?? null,
+      part === "firstHalf" ? paidMethod : previous?.round1PaymentMethod ?? null,
     round2PaidDate:
-      round === 2 ? paidDate : previous?.round2PaidDate ?? null,
+      part === "secondHalf" ? paidDate : previous?.round2PaidDate ?? null,
     round2PaymentMethod:
-      round === 2 ? paidMethod : previous?.round2PaymentMethod ?? null,
+      part === "secondHalf" ? paidMethod : previous?.round2PaymentMethod ?? null,
   };
 
-  const amount =
-    part === "fullMonth" ? effectiveWage : effectiveWage / 2;
-
+  const amount = part === "fullMonth" ? effectiveWage : effectiveWage / 2;
   const partLabel =
     part === "firstHalf"
       ? " (1st Half)"
       : part === "secondHalf"
         ? " (2nd Half)"
         : "";
-
   const isMonthEnd = part === "fullMonth";
-  const title =
-    `${isMonthEnd ? "Month-End Salary" : "Fortnightly Wage"} - ${staff.name}${partLabel}`;
-  const category =
-    isMonthEnd ? "Month-End Salaries" : "Fortnightly Wages";
+  const title = `${isMonthEnd ? "Month-End Salary" : "Fortnightly Wage"} - ${staff.name}${partLabel}`;
+  const category = isMonthEnd ? "Month-End Salaries" : "Fortnightly Wages";
 
-  const values = {
-    staff_id: staff.id,
+  const conflictTarget = "workspace_id,staff_id,billing_month";
+
+  const toDbPayload = (payment: PayrollPayment) => ({
     workspace_id: activeWorkspaceId,
+    staff_id: staff.id,
     billing_month: selectedMonth,
-    monthly_wage: effectiveWage,
-    first_half_paid: nextPayment.firstHalfPaid,
-    second_half_paid: nextPayment.secondHalfPaid,
-    full_month_paid: nextPayment.fullMonthPaid,
-    round_1_paid_date: nextPayment.round1PaidDate,
-    round_1_payment_method: nextPayment.round1PaymentMethod,
-    round_2_paid_date: nextPayment.round2PaidDate,
-    round_2_payment_method: nextPayment.round2PaymentMethod,
-  };
+    monthly_wage: payment.monthlyWage,
+    first_half_paid: payment.firstHalfPaid,
+    second_half_paid: payment.secondHalfPaid,
+    full_month_paid: payment.fullMonthPaid,
+    round1_paid_date: payment.round1PaidDate,
+    round1_payment_method: payment.round1PaymentMethod,
+    round2_paid_date: payment.round2PaidDate,
+    round2_payment_method: payment.round2PaymentMethod,
+  });
 
   const restorePayment = async () => {
     if (previous) {
       const { error } = await supabase
         .from("payroll_payments")
-        .upsert(
-          {
-            staff_id: staff.id,
-            workspace_id: activeWorkspaceId,
-            billing_month: selectedMonth,
-            monthly_wage: previous.monthlyWage,
-            first_half_paid: previous.firstHalfPaid,
-            second_half_paid: previous.secondHalfPaid,
-            full_month_paid: previous.fullMonthPaid,
-            round_1_paid_date: previous.round1PaidDate,
-            round_1_payment_method: previous.round1PaymentMethod,
-            round_2_paid_date: previous.round2PaidDate,
-            round_2_payment_method: previous.round2PaymentMethod,
-          },
-          { onConflict: "staff_id,billing_month" }
-        );
+        .upsert(toDbPayload(previous), { onConflict: conflictTarget });
 
       if (error) {
         setDbError(`Could not restore payroll record: ${error.message}`);
@@ -3598,8 +3556,8 @@ return monthlyWage;
       const { error } = await supabase
         .from("payroll_payments")
         .delete()
-        .eq("staff_id", staff.id)
         .eq("workspace_id", activeWorkspaceId)
+        .eq("staff_id", staff.id)
         .eq("billing_month", selectedMonth);
 
       if (error) {
@@ -3608,12 +3566,27 @@ return monthlyWage;
     }
   };
 
+  // Optimistic UI update so clicks respond immediately
+  setPayrollPayments((current) => [
+    ...current.filter(
+      (record) =>
+        !(
+          record.workspaceId === activeWorkspaceId &&
+          record.staffId === staff.id &&
+          record.billingMonth === selectedMonth
+        )
+    ),
+    nextPayment,
+  ]);
+
   try {
     const { error: paymentError } = await supabase
       .from("payroll_payments")
-      .upsert(values, { onConflict: "staff_id,billing_month" });
+      .upsert(toDbPayload(nextPayment), { onConflict: conflictTarget });
 
-    if (paymentError) throw paymentError;
+    if (paymentError) {
+      throw new Error(`Payroll save failed: ${paymentError.message}`);
+    }
 
     if (wasPaid) {
       const { error: expenseError } = await supabase
@@ -3625,43 +3598,44 @@ return monthlyWage;
         .eq("title", title);
 
       if (expenseError) {
-        await restorePayment();
-        throw expenseError;
+        setDbError(
+          `Payroll saved, but wage expense could not be removed: ${expenseError.message}`
+        );
       }
     } else {
-      const { error: expenseError } = await supabase
-        .from("expenses")
-        .insert({
-          workspace_id: activeWorkspaceId,
-          billing_month: selectedMonth,
-          title,
-          category,
-          payment_method: paidMethod,
-          staff_id: staff.id,
-          staff_name: staff.name,
-          amount,
-          date: paidDate,
-        });
+      const { error: expenseError } = await supabase.from("expenses").insert({
+        workspace_id: activeWorkspaceId,
+        billing_month: selectedMonth,
+        title,
+        category,
+        payment_method: paidMethod,
+        staff_id: staff.id,
+        staff_name: staff.name,
+        amount,
+        date: paidDate ?? getLocalTodayISO(),
+      });
 
       if (expenseError) {
-        await restorePayment();
-        throw expenseError;
+        setDbError(
+          `Payroll saved, but wage expense could not be added: ${expenseError.message}`
+        );
       }
     }
 
-    setPayrollPayments((current) => [
-      ...current.filter(
+    await fetchWorkspaceRecords(activeWorkspaceId);
+  } catch (error) {
+    await restorePayment();
+    setPayrollPayments((current) => {
+      const withoutCurrent = current.filter(
         (record) =>
           !(
+            record.workspaceId === activeWorkspaceId &&
             record.staffId === staff.id &&
             record.billingMonth === selectedMonth
           )
-      ),
-      nextPayment,
-    ]);
-
-    await fetchWorkspaceRecords(activeWorkspaceId);
-  } catch (error) {
+      );
+      return previous ? [...withoutCurrent, previous] : withoutCurrent;
+    });
     setDbError(
       error instanceof Error
         ? error.message
@@ -3675,7 +3649,6 @@ return monthlyWage;
     });
   }
 };
-
   const handleUpdatePayrollPaymentDetails = async (
     staff: StaffMember,
     part: "firstHalf" | "secondHalf" | "fullMonth",
@@ -4358,28 +4331,133 @@ return monthlyWage;
   const duplicateClientIdSet = new Set(duplicateClientIds);
   const duplicateStaffIdSet = new Set(duplicateStaffIds);
   const duplicateExpenseIdSet = new Set(duplicateExpenseIds);
+  const navItems: Array<{ id: MainPage; label: string }> = [
+    { id: "overview", label: "Dashboard" },
+    { id: "clients", label: "Clients & Income" },
+    { id: "expenses", label: "Wages & Expenses" },
+    { id: "roster", label: "Area Timetable" },
+    { id: "messaging", label: "Bulk Messaging" },
+  ];
+
+  const handleNavigate = (page: MainPage) => {
+    setActivePage(page);
+    setMobileNavOpen(false);
+  };
 
   return (
-    <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-[#F5F5F7] text-[#1D1D1F] antialiased selection:bg-[#0071E3]/15 pb-28">
-      {/* RESPONSIVE TWO-ROW HEADER ON MOBILE, SINGLE-ROW ON DESKTOP */}
-      <header className="bg-white/95 backdrop-blur-md border-b border-black/[0.06] sticky top-0 z-30">
-        <div className="max-w-5xl mx-auto w-full min-w-0 px-2 sm:px-5 py-2.5 space-y-2 sm:space-y-0 sm:flex sm:items-center sm:justify-between sm:gap-3">
-          {/* Row 1 (Mobile) / Left Group (Desktop) */}
-          <div className="flex items-center justify-between gap-2 min-w-0 flex-1">
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <div
-                title="Business Ops Tracker"
-                className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl sm:rounded-2xl bg-[#1D1D1F] text-white flex items-center justify-center font-bold text-xs tracking-tight shrink-0 shadow-sm"
-              >
+    <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-[#F5F5F7] text-[#1D1D1F] antialiased selection:bg-[#0071E3]/15 flex">
+      {/* DESKTOP FIXED LEFT SIDEBAR */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 lg:sticky lg:top-0 lg:h-screen bg-[#2C3E38] text-[#F5F5F0] border-r border-black/10 p-4 justify-between">
+        <div className="space-y-6">
+          {/* Brand + Workspace Switcher */}
+          <div className="space-y-4">
+            <div className="flex items-center gap-2.5 px-1">
+              <div className="w-9 h-9 rounded-xl bg-[#F5F5F0] text-[#2C3E38] flex items-center justify-center font-bold text-xs tracking-tight shrink-0 shadow-sm">
                 BO
               </div>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-white truncate">
+                  Business Ops Tracker
+                </p>
+                <p className="text-[11px] text-white/65 truncate">{userEmail}</p>
+              </div>
+            </div>
 
-              <div className="flex items-center gap-1.5 bg-[#F5F5F7] hover:bg-[#EFEFF2] rounded-full pl-3 pr-2.5 py-1.5 border border-black/[0.06] transition min-w-0 flex-1 sm:flex-initial">
-                <Building2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#1D1D1F] shrink-0" />
+            <div className="flex items-center gap-2 bg-white/10 hover:bg-white/15 rounded-xl px-3 py-2 border border-white/10 transition">
+              <Building2 className="w-4 h-4 text-[#E6C27A] shrink-0" />
+              <select
+                value={activeWorkspaceId}
+                onChange={(e) => handleCompanySelectChange(e.target.value)}
+                className="bg-transparent font-medium text-xs text-white focus:outline-none truncate w-full [&>option]:text-[#1D1D1F]"
+              >
+                {activeWorkspaces.map((ws) => (
+                  <option key={ws.id} value={ws.id}>
+                    {ws.name}
+                  </option>
+                ))}
+                <option value="__add_new__">+ Add New Company...</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Nav Links */}
+          <nav className="space-y-1.5">
+            {navItems.map((item) => {
+              const isActive = activePage === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleNavigate(item.id)}
+                  className={`w-full text-left px-3.5 py-2.5 rounded-xl text-sm font-medium transition flex items-center justify-between ${
+                    isActive
+                      ? "bg-[#F5F5F0] text-[#2C3E38] shadow-sm font-semibold"
+                      : "text-white/80 hover:bg-white/10 hover:text-white"
+                  }`}
+                >
+                  <span>{item.label}</span>
+                  {isActive && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#C89B3C]" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        {/* Bottom Account / Sign Out */}
+        <div className="pt-4 border-t border-white/10 space-y-2">
+          {onSignOut && (
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="w-full px-3.5 py-2 rounded-xl text-xs font-semibold text-white/80 hover:text-white hover:bg-white/10 flex items-center gap-2 transition"
+            >
+              <LogOut className="w-4 h-4" />
+              Sign Out
+            </button>
+          )}
+        </div>
+      </aside>
+
+      {/* MOBILE SLIDE-OVER DRAWER */}
+      {mobileNavOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <button
+            type="button"
+            aria-label="Close navigation menu"
+            onClick={() => setMobileNavOpen(false)}
+            className="fixed inset-0 bg-black/45 backdrop-blur-[1px]"
+          />
+          <aside className="relative w-72 max-w-[85vw] h-full bg-[#2C3E38] text-[#F5F5F0] p-4 flex flex-col justify-between shadow-2xl">
+            <div className="space-y-5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-8 h-8 rounded-xl bg-[#F5F5F0] text-[#2C3E38] flex items-center justify-center font-bold text-xs shrink-0">
+                    BO
+                  </div>
+                  <span className="text-sm font-semibold text-white truncate">
+                    Business Ops
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMobileNavOpen(false)}
+                  className="px-2.5 py-1 rounded-lg bg-white/10 text-white text-xs font-semibold"
+                >
+                  Close
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2 bg-white/10 rounded-xl px-3 py-2 border border-white/10">
+                <Building2 className="w-4 h-4 text-[#E6C27A] shrink-0" />
                 <select
                   value={activeWorkspaceId}
-                  onChange={(e) => handleCompanySelectChange(e.target.value)}
-                  className="bg-transparent font-semibold text-xs sm:text-sm text-[#1D1D1F] focus:outline-none truncate w-full sm:w-auto sm:max-w-[230px]"
+                  onChange={(e) => {
+                    handleCompanySelectChange(e.target.value);
+                    setMobileNavOpen(false);
+                  }}
+                  className="bg-transparent font-medium text-xs text-white focus:outline-none truncate w-full [&>option]:text-[#1D1D1F]"
                 >
                   {activeWorkspaces.map((ws) => (
                     <option key={ws.id} value={ws.id}>
@@ -4390,13 +4468,62 @@ return monthlyWage;
                 </select>
               </div>
 
-              <span className="hidden lg:inline-flex text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#2E6F40]/12 text-[#2E6F40] shrink-0">
-                Phase 1 Active
+              <nav className="space-y-1.5">
+                {navItems.map((item) => {
+                  const isActive = activePage === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handleNavigate(item.id)}
+                      className={`w-full text-left px-3.5 py-2.5 rounded-xl text-sm font-medium transition ${
+                        isActive
+                          ? "bg-[#F5F5F0] text-[#2C3E38] font-semibold"
+                          : "text-white/85 hover:bg-white/10"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </nav>
+            </div>
+
+            {onSignOut && (
+              <button
+                type="button"
+                onClick={onSignOut}
+                className="w-full px-3.5 py-2.5 rounded-xl text-xs font-semibold text-white/85 hover:bg-white/10 flex items-center gap-2 border-t border-white/10 pt-4"
+              >
+                <LogOut className="w-4 h-4" />
+                Sign Out
+              </button>
+            )}
+          </aside>
+        </div>
+      )}
+
+      {/* MAIN CONTENT WRAPPER */}
+      <div className="flex-1 min-w-0 flex flex-col pb-28">
+        {/* COMPACT MOBILE/DESKTOP TOP BAR */}
+        <header className="bg-white/95 backdrop-blur-md border-b border-black/[0.06] sticky top-0 z-30">
+          <div className="max-w-5xl mx-auto w-full min-w-0 px-3 sm:px-5 py-2.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen(true)}
+                aria-label="Open navigation menu"
+                className="lg:hidden px-3 py-1.5 rounded-xl border border-black/[0.08] bg-[#F5F5F7] text-xs font-semibold text-[#1D1D1F] shrink-0"
+              >
+                Menu
+              </button>
+              <span className="font-semibold text-sm text-[#1D1D1F] truncate">
+                {navItems.find((item) => item.id === activePage)?.label ??
+                  "Dashboard"}
               </span>
             </div>
 
-            {/* Mobile-only Bell & Account Pill */}
-            <div className="flex sm:hidden items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={() => setReminderWidgetMinimized((prev) => !prev)}
@@ -4410,271 +4537,9 @@ return monthlyWage;
                   </span>
                 )}
               </button>
-
-              {onSignOut && (
-                <button
-                  type="button"
-                  onClick={() => setShowAccountMenu((prev) => !prev)}
-                  className="w-8 h-8 rounded-full bg-[#2E6F40] text-white text-xs font-bold flex items-center justify-center uppercase"
-                >
-                  {(userEmail?.[0] || "U").toUpperCase()}
-                </button>
-              )}
             </div>
           </div>
-
-          {/* Row 2 (Mobile) / Right Group (Desktop) */}
-          <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
-            <div className="flex items-center gap-1.5 bg-[#F5F5F7] hover:bg-[#EFEFF2] border border-black/[0.06] rounded-full px-3 py-1.5 transition flex-1 sm:flex-initial justify-center">
-              <Calendar className="w-3.5 h-3.5 text-[#6E6E73] shrink-0" />
-              <select
-                value={selectedMonth}
-                onChange={(e) => setSelectedMonth(e.target.value)}
-                className="bg-transparent font-semibold text-xs text-[#1D1D1F] focus:outline-none"
-              >
-                {currentAvailableMonths.map((m) => (
-                  <option key={m} value={m}>
-                    {formatMonthLabel(m)}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Consolidated Actions Dropdown Menu */}
-            <div className="relative" ref={actionsMenuRef}>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowActionsMenu((prev) => !prev);
-                  setShowAccountMenu(false);
-                }}
-                className="flex items-center gap-1.5 bg-white hover:bg-[#F5F5F7] border border-black/[0.08] text-[#1D1D1F] px-3 py-1.5 rounded-full text-xs font-semibold transition"
-              >
-                <MoreHorizontal className="w-4 h-4 text-[#1D1D1F]" />
-                <span>Actions</span>
-                <ChevronDown className="w-3.5 h-3.5 text-[#6E6E73]" />
-              </button>
-
-              {showActionsMenu && (
-                <div className="absolute right-0 mt-2 w-64 bg-white rounded-2xl border border-black/[0.08] shadow-[0_14px_36px_rgba(0,0,0,0.12)] py-2 z-50">
-                  <div className="px-3.5 py-1.5">
-                    <p className="text-[10px] font-semibold uppercase tracking-wider text-[#86868B]">
-                      Month &amp; Messaging
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowActionsMenu(false);
-                      openTemplatesModal();
-                    }}
-                    className="w-full text-left px-3.5 py-2 text-xs font-semibold text-[#0071E3] hover:bg-[#0071E3]/[0.07] flex items-center gap-2.5 transition"
-                  >
-                    <Sparkles className="w-4 h-4 shrink-0" />
-                    Edit WhatsApp &amp; Email Templates
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowActionsMenu(false);
-                      setRolloverTargetMonth(getNextMonth(selectedMonth));
-                      setShowRolloverModal(true);
-                    }}
-                    className="w-full text-left px-3.5 py-2 text-xs font-semibold text-[#2E6F40] hover:bg-[#2E6F40]/[0.07] flex items-center gap-2.5 transition"
-                  >
-                    <ArrowRightCircle className="w-4 h-4 shrink-0" />
-                    Copy / Roll Over Month...
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowActionsMenu(false);
-                      handleAddEarlierMonth();
-                    }}
-                    className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#1D1D1F] hover:bg-[#F5F5F7] flex items-center gap-2.5 transition"
-                  >
-                    <Calendar className="w-4 h-4 text-[#6E6E73] shrink-0" />
-                    + Add Earlier Month
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowActionsMenu(false);
-                      setShowAddReminderModal(true);
-                    }}
-                    className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#1D1D1F] hover:bg-[#F5F5F7] flex items-center gap-2.5 transition"
-                  >
-                    <Plus className="w-4 h-4 text-[#0071E3] shrink-0" />
-                    New Reminder
-                  </button>
-
-                  <div className="my-1.5 border-t border-black/[0.06]" />
-
-                  <div className="px-3.5 py-1">
-                    <p className="text-[10px] font-semibold uppercase tracking-wider text-[#86868B]">
-                      Workspace
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowActionsMenu(false);
-                      setShowNewCompanyModal(true);
-                    }}
-                    className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#1D1D1F] hover:bg-[#F5F5F7] flex items-center gap-2.5 transition"
-                  >
-                    <Building2 className="w-4 h-4 text-[#6E6E73] shrink-0" />
-                    + Add New Company
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowActionsMenu(false);
-                      openManageCompanyModal();
-                    }}
-                    className="w-full text-left px-3.5 py-2 text-xs font-medium text-[#1D1D1F] hover:bg-[#F5F5F7] flex items-center gap-2.5 transition"
-                  >
-                    <Settings className="w-4 h-4 text-[#6E6E73] shrink-0" />
-                    Company Settings &amp; Archive
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setReminderWidgetMinimized((prev) => !prev)}
-              title="Show or hide reminders"
-              className="hidden sm:flex relative p-2 rounded-full border border-black/[0.08] bg-white hover:bg-[#F5F5F7] transition"
-            >
-              <Bell className="w-4 h-4 text-[#1D1D1F]" />
-              {totalPendingReminders > 0 && (
-                <span className="absolute -top-1 -right-1 bg-[#FF3B30] text-white text-[10px] font-bold w-4 h-4 rounded-full flex items-center justify-center">
-                  {totalPendingReminders}
-                </span>
-              )}
-            </button>
-
-            {onSignOut && (
-              <div className="relative" ref={accountMenuRef}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowAccountMenu((prev) => !prev);
-                    setShowActionsMenu(false);
-                  }}
-                  className="hidden sm:flex items-center gap-1.5 bg-[#F5F5F7] hover:bg-[#E8E8ED] border border-black/[0.06] rounded-full pl-1.5 pr-2.5 py-1 transition"
-                >
-                  <span className="w-6 h-6 rounded-full bg-[#2E6F40] text-white text-[11px] font-bold flex items-center justify-center uppercase">
-                    {(userEmail?.[0] || "U").toUpperCase()}
-                  </span>
-                  <span className="hidden md:inline text-xs font-medium text-[#1D1D1F] max-w-[120px] truncate">
-                    {userEmail}
-                  </span>
-                  <ChevronDown className="w-3.5 h-3.5 text-[#6E6E73]" />
-                </button>
-
-                {showAccountMenu && (
-                  <div className="absolute right-0 mt-2 w-56 bg-white rounded-2xl border border-black/[0.08] shadow-[0_14px_36px_rgba(0,0,0,0.12)] py-2 z-50">
-                    <div className="px-3.5 py-2 border-b border-black/[0.06]">
-                      <p className="text-[11px] text-[#86868B]">Signed in as</p>
-                      <p className="text-xs font-semibold text-[#1D1D1F] truncate">
-                        {userEmail}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowAccountMenu(false);
-                        onSignOut();
-                      }}
-                      className="w-full text-left px-3.5 py-2 text-xs font-semibold text-[#FF3B30] hover:bg-[#FFF5F5] flex items-center gap-2 transition mt-1"
-                    >
-                      <LogOut className="w-3.5 h-3.5" />
-                      Sign Out
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* SEPARATE PAGE NAVIGATION BAR */}
-        <div className="border-t border-black/[0.05] bg-[#FBFBFD]">
-          <div className="max-w-5xl mx-auto px-4 sm:px-5 py-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-            <button
-              type="button"
-              onClick={() => setActivePage("overview")}
-              className={`px-4 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 shrink-0 transition ${
-                activePage === "overview"
-                  ? "bg-[#1D1D1F] text-white shadow-sm"
-                  : "text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.04]"
-              }`}
-            >
-              <LayoutDashboard className="w-3.5 h-3.5" />
-              Overview
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActivePage("clients")}
-              className={`px-4 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 shrink-0 transition ${
-                activePage === "clients"
-                  ? "bg-[#1D1D1F] text-white shadow-sm"
-                  : "text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.04]"
-              }`}
-            >
-              <Users className="w-3.5 h-3.5" />
-              Clients &amp; Income ({monthlyContracts.length + adHocClientsList.length})
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActivePage("expenses")}
-              className={`px-4 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 shrink-0 transition ${
-                activePage === "expenses"
-                  ? "bg-[#1D1D1F] text-white shadow-sm"
-                  : "text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.04]"
-              }`}
-            >
-              <Receipt className="w-3.5 h-3.5" />
-              Expenses &amp; Wages ({monthExpenses.length})
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActivePage("timetable")}
-              className={`px-4 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 shrink-0 transition ${
-                activePage === "timetable"
-                  ? "bg-[#1D1D1F] text-white shadow-sm"
-                  : "text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.04]"
-              }`}
-            >
-              <Truck className="w-3.5 h-3.5" />
-              Area Timetable &amp; Crew ({routeRoster.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActivePage("bulk")}
-              className={`px-4 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 shrink-0 transition ${
-                activePage === "bulk"
-                  ? "bg-[#1D1D1F] text-white shadow-sm"
-                  : "text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.04]"
-              }`}
-            >
-              <MessageCircle className="w-3.5 h-3.5" />
-              Bulk Messaging
-            </button>
-          </div>
-        </div>
-      </header>
+        </header>
 
       {/* Main Workspace Canvas */}
       <main className="max-w-5xl mx-auto px-4 sm:px-5 pt-6 space-y-6">
@@ -8678,7 +8543,8 @@ return monthlyWage;
             </button>
           </form>
         </div>
-      )}
+ )}
+      </div>
     </div>
   );
 }

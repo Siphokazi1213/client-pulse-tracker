@@ -22,4 +22,44 @@ create index if not exists payroll_payments_workspace_month_idx
 comment on column public.payroll_payments.monthly_wage is
   'Month-specific staff wage snapshot used by payroll and wage expenses.';
 
+alter table public.payroll_payments enable row level security;
+
+grant select, insert, update, delete on table public.payroll_payments to authenticated;
+
+drop policy if exists "Workspace owners can read payroll payments" on public.payroll_payments;
+create policy "Workspace owners can read payroll payments"
+  on public.payroll_payments for select to authenticated
+  using (exists (
+    select 1 from public.workspaces w
+    where w.id = payroll_payments.workspace_id and w.owner_id = auth.uid()
+  ));
+
+drop policy if exists "Workspace owners can add payroll payments" on public.payroll_payments;
+create policy "Workspace owners can add payroll payments"
+  on public.payroll_payments for insert to authenticated
+  with check (exists (
+    select 1 from public.workspaces w
+    where w.id = payroll_payments.workspace_id and w.owner_id = auth.uid()
+  ));
+
+drop policy if exists "Workspace owners can update payroll payments" on public.payroll_payments;
+create policy "Workspace owners can update payroll payments"
+  on public.payroll_payments for update to authenticated
+  using (exists (
+    select 1 from public.workspaces w
+    where w.id = payroll_payments.workspace_id and w.owner_id = auth.uid()
+  ))
+  with check (exists (
+    select 1 from public.workspaces w
+    where w.id = payroll_payments.workspace_id and w.owner_id = auth.uid()
+  ));
+
+drop policy if exists "Workspace owners can delete payroll payments" on public.payroll_payments;
+create policy "Workspace owners can delete payroll payments"
+  on public.payroll_payments for delete to authenticated
+  using (exists (
+    select 1 from public.workspaces w
+    where w.id = payroll_payments.workspace_id and w.owner_id = auth.uid()
+  ));
+
 notify pgrst, 'reload schema';
