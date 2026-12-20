@@ -4335,8 +4335,8 @@ return monthlyWage;
     { id: "overview", label: "Dashboard" },
     { id: "clients", label: "Clients & Income" },
     { id: "expenses", label: "Wages & Expenses" },
-    { id: "roster", label: "Area Timetable" },
-    { id: "messaging", label: "Bulk Messaging" },
+    { id: "timetable", label: "Area Timetable" },
+    { id: "bulk", label: "Bulk Messaging" },
   ];
 
   const handleNavigate = (page: MainPage) => {
